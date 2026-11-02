@@ -229,6 +229,7 @@ Key rules enforced in the prompt:
 - **Decompose first, act second** — never call tools before planning
 - **Delegate aggressively** — 2+ tool calls → delegate to sub-agent
 - **Verify before synthesizing** — read child artifacts, confirm they exist
+- **Communicate compactly** — lead with the result; default one short paragraph or ≤3 bullets
 - **Context health** — compress at 50+ messages, delegate at 5–15 turns
 - **Artifact-driven communication** — write findings to disk, reference by path
 

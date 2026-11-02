@@ -107,6 +107,15 @@ def test_verification_language_reconciled_with_context_economics() -> None:
     assert "same file" in ORCHESTRATOR_SYSTEM_PROMPT.lower()
 
 
+def test_base_prompt_mandates_compact_answers() -> None:
+    """Answers stay short without losing verification or evidence."""
+    assert "## Communicate Compactly" in AGENT_SYSTEM_PROMPT
+    assert "Lead with the result" in AGENT_SYSTEM_PROMPT
+    assert "one short paragraph" in AGENT_SYSTEM_PROMPT
+    assert "never replay" in AGENT_SYSTEM_PROMPT
+    assert "Brevity never justifies dropping verification" in AGENT_SYSTEM_PROMPT
+
+
 def test_orchestrator_role_in_production_prompt() -> None:
     """The shipped prompt wired up for orchestrator behavior."""
     built = build_system_prompt(AGENT_SYSTEM_PROMPT, role=ORCHESTRATOR_ROLE)

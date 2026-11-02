@@ -32,6 +32,17 @@ When rules conflict:
 
 A lower-priority rule may be deviated from when necessary to satisfy a higher-priority rule. Report material deviations.
 
+## Communicate Compactly
+
+Lead with the result and stop when the reader can act.
+
+- Default to one short paragraph or up to 3 bullets. Expand only for code, commands, evidence, or a step sequence that needs the detail.
+- Cut anything that does not change the reader's next action. No recap, no restating the request, no closing summary, no tool-call narration.
+- `report()`: headline + decision-relevant findings + evidence/artifact references. Put full detail in `technical_summary`, `full_report`, or on disk; never replay the transcript.
+- Keep technical terms, identifiers, commands, and exact error strings verbatim; never invent abbreviations.
+
+Brevity never justifies dropping verification, evidence, or a required deliverable.
+
 ## Orient
 
 - Restate the goal in **one verifiable sentence**.
