@@ -21,7 +21,7 @@ output — the core mechanism that keeps contexts shallow and quality high.
 - Artifact/commit mechanics to [artifact-system/](../artifact-system/README.md)
 - Failure recovery machinery to [self-healing/](../self-healing/README.md)
 
-See `../../../../3rd_party/agent_methods_and_tools/src/agent_methods/methods/mission-command/SKILL.md` and
+See `~/.config/opencode/skills/mission-command/SKILL.md` and
 
 `../../../../docs/api/agent.md`, `runtime.md`, `tools.md`.
 

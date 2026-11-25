@@ -11,8 +11,8 @@ intentionally small and should stay that way.
 - `references/` — the durable rationale library loaded by the runtime's own
   agent system prompt (see `src/dynamic_harness/core/references.py`,
   `DEFAULT_REFERENCES_DIR = "docs/references"`). Plain rationale only — skills
-  are installed from the generic `3rd_party/agent_methods_and_tools` library
-  into `.agents/skills/` and wired via `agent.skills_dir` (see the skills
+  are installed from a generic agent-methods library
+  into `~/.config/opencode/skills/` and wired via `agent.skills_dir` (see the skills
   section of `../AGENTS.md`).
 - `breakdown/` — the repo's **definition state**: the seven-layer product
   breakdown (intent, product, architecture, implementation, verification,
@@ -27,12 +27,12 @@ intentionally small and should stay that way.
 ## What does NOT live here
 
 Task-specific instruction packages (skills) are installed into
-[`.agents/skills/`](../.agents/skills/), not stored in `docs/`. `api/` pages
+`~/.config/opencode/skills/`, not stored in `docs/`. `api/` pages
 are generated from code and never hand-edited.
 
 ## Why the split is intentional
 
-`docs/references/` and the installed skills root (`.agents/skills/`) are loaded
+`docs/references/` and the installed skills root (`~/.config/opencode/skills/`) are loaded
 by the runtime's agent system prompt, so they must stay at stable, runtime-known
 paths. `docs/api/` documents the runtime surface and is regenerated from code.
 Everything that answers a *definition* question (why, what, how-organized,

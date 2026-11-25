@@ -5,7 +5,7 @@ summary: Seven-layer definition state of the repo — current state, boundary ru
 
 # Product Breakdown — dynamic_harness
 
-The repo's **definition state**: the seven-layer breakdown that makes the development rationale explicit. Binding instance of the [`product-breakdown` method](../../3rd_party/agent_methods_and_tools/src/agent_methods/methods/product-breakdown/SKILL.md) (installed as a skill into `.agents/skills/`). Every leaf carries a stable content-type id (`INFO-`/`EVAL-`/`IMP-`) cited in backticks; decisions and retired material are cold-stored in the decision archive; layer indexes and the archive index are generated.
+The repo's **definition state**: the seven-layer breakdown that makes the development rationale explicit. Binding instance of the `product-breakdown` method (`~/.config/opencode/skills/product-breakdown/SKILL.md`) (installed as a global skill under `~/.config/opencode/skills/`). Every leaf carries a stable content-type id (`INFO-`/`EVAL-`/`IMP-`) cited in backticks; decisions and retired material are cold-stored in the decision archive; layer indexes and the archive index are generated.
 
 ## The Seven Layers
 

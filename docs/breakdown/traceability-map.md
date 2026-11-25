@@ -22,8 +22,8 @@ Seed map linking **Claim/Need → Decision → Realizing artifact/evidence**, cr
 | "Recover from failure without grinding" | `deprecated/decision-log.md` (self-healing) | `02-architecture/concepts/self-healing/README.md`, `00-intent/competitive-differentiation/README.md`, `04-verification/gap-analysis/README.md` G2 RESOLVED |
 | "Choose collaboration topology on evidence" | `deprecated/decision-log.md` (benchmark-driven verification) | `06-evolution/investigations/communication-structures/{RESULTS.md, metrics-cells.json, FINDINGS.md}` |
 | "Composable CLI for automation" | `deprecated/decision-log.md` (CLI-first minimal) | `01-product/requirements/README.md` FR/NFR, `06-evolution/backlog.md` |
-| "Delegate when it pays; right-size ceremony" | `deprecated/decision-log.md` (golden delegation rule) | `02-architecture/methodology/README.md`, `3rd_party/agent_methods_and_tools/src/agent_methods/methods/delegation-guidelines/SKILL.md`, `3rd_party/agent_methods_and_tools/src/agent_methods/methods/tool-motivations/SKILL.md` |
-| "Child autonomy safe via intent" | `deprecated/decision-log.md` (mission-command briefs) | `3rd_party/agent_methods_and_tools/src/agent_methods/methods/mission-command/SKILL.md`, `02-architecture/concepts/delegation-model/README.md`, `03-implementation/` (BriefPolicy in `src/dynamic_harness/core/policies/brief.py`) |
+| "Delegate when it pays; right-size ceremony" | `deprecated/decision-log.md` (golden delegation rule) | `02-architecture/methodology/README.md`, `~/.config/opencode/skills/delegation-guidelines/SKILL.md`, `~/.config/opencode/skills/tool-motivations/SKILL.md` |
+| "Child autonomy safe via intent" | `deprecated/decision-log.md` (mission-command briefs) | `~/.config/opencode/skills/mission-command/SKILL.md`, `02-architecture/concepts/delegation-model/README.md`, `03-implementation/` (BriefPolicy in `src/dynamic_harness/core/policies/brief.py`) |
 | "Definition state stays navigable and canonical, not accumulated" | `AD-009` (node model) | `README.md` (Node Model), `docs/references/information_hygiene.md` |
 
 ## What Is Not Yet Traced (open work)

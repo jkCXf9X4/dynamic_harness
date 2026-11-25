@@ -48,7 +48,7 @@ pytest            # from repo root; testpaths=["tests"]; asyncio_mode=auto
 ## Definition-State Check (node sizes)
 
 ```bash
-PB=.agents/skills/product-breakdown/scripts/pb
+PB=~/.config/opencode/skills/product-breakdown-folder/scripts/pb
 python3 "$PB" node-size --strict   # AD-009 node budget
 ```
 

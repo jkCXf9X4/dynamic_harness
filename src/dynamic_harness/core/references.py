@@ -12,9 +12,9 @@ Two separate, canonical roots (each discovered independently):
   index the agent ``read``s on demand. Never role-scoped.
 - **Skills** (``<skills root>/<name>/SKILL.md``) — task-specific instruction
   packages, one directory per skill, typically installed from a *generic*
-  agent-methods library (``3rd_party/agent_methods_and_tools`` → copied to
-  ``.agents/skills`` via its ``agent-methods`` command, then wired with
-  ``agent.skills_dir``). Each skill has ``name`` + ``description`` frontmatter
+  agent-methods library installed at ``~/.config/opencode/skills`` (via its
+  ``agent-methods`` command, then wired with ``agent.skills_dir``). Each
+  skill has ``name`` + ``description`` frontmatter
   and optional ``roles``; the ``description`` is a *trigger*: a short
   when-to-use signal that is always visible, while the full body is loaded on
   demand via the ``skill_load`` tool. A skill with a ``roles`` scope is only
@@ -62,15 +62,14 @@ def resolve_references_root(root: str | Path | None) -> Path | None:
 def resolve_skills_root(root: str | Path | None) -> Path | None:
     """Effective skills root: explicit override, else an on-disk ``skills``.
 
-    Skills are installed from a generic agent-methods library (e.g.
-    ``3rd_party/agent_methods_and_tools`` → ``.agents/skills``) and wired with
-    an explicit ``agent.skills_dir``. With ``None`` (no explicit dir) the root
+    Skills are installed from a generic agent-methods library at
+    ``~/.config/opencode/skills`` and wired with an explicit ``agent.skills_dir``. With ``None`` (no explicit dir) the root
     resolves to a cwd-relative ``skills`` when one exists — the package itself
     ships no bundled skills. Returns ``None`` when no skills exist — the layer
     is purely additive.
     """
     if root is not None:
-        return Path(root)
+        return Path(root).expanduser()
     if _PACKAGE_SKILLS_DIR.is_dir():
         return _PACKAGE_SKILLS_DIR
     cwd_skills = Path(DEFAULT_SKILLS_DIR)
@@ -197,7 +196,7 @@ class Skill:
     """A skill-shaped instruction doc: name + description triggers, body on demand.
 
     Canonical storage is one directory per skill (``<root>/<name>/SKILL.md``,
-    e.g. an installed copy of the generic library under ``.agents/skills``),
+    e.g. an installed copy of the generic library under ``~/.config/opencode/skills``),
     with sibling resource files reachable via ``dir``. The ``description`` is the
     *trigger* the model matches against its task; the body is loaded via
     ``skill_load`` only when the model decides it applies. ``roles`` scopes

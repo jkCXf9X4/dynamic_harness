@@ -1,6 +1,6 @@
 # product-breakdown — this repo's overrides of the standard defaults.
-# Standard: 3rd_party/agent_methods_and_tools/methods/product-breakdown/
-# The tool is at .agents/skills/product-breakdown/scripts/pb (installed skill).
+# Standard: ~/.config/opencode/skills/product-breakdown/
+# The tool is at ~/.config/opencode/skills/product-breakdown-folder/scripts/pb (installed skill).
 
 [layout]
 # Decision records and retired material (tombstones, under the zip's

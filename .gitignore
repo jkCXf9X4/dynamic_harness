@@ -1,6 +1,6 @@
 .dynamic-harness/
 
-# Installed agent-method skills and OpenCode commands (from 3rd_party/agent_methods_and_tools via its install.py)
+# Installed agent-method skills and OpenCode commands (from a generic agent-methods library via its install.py)
 .agents/
 .opencode/
 tmp/

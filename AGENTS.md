@@ -107,7 +107,7 @@ tests/                   → pytest suite (backend/ + cli/)
 docs/                    → api/ (module-level API reference) + references/ (rationale library)
 docs/breakdown/          → systems-engineering record (seven layers; start at its README.md)
 docs/archive/            → decision archive (archive.zip: records + deprecated tombstones; generated index)
-.agents/skills/          → installed skills (gitignored; source: 3rd_party/agent_methods_and_tools)
+~/.config/opencode/skills/ → installed skills (global; source: a generic agent-methods library)
 ```
 
 ## Where the Detail Lives
@@ -164,7 +164,7 @@ Data flow, in one line: `User/CLI → Runtime.delegate(Task) → Agent.run()` (t
 | Change terminal interface | `cli/terminal.py` |
 | Change agent methodology | `docs/breakdown/02-architecture/methodology/README.md` |
 | Decision archive (records/tombstones) | `docs/archive/` — read via the `product-breakdown` skill's `pb archive` commands, never browsed |
-| Change rationale / reference library | `core/references.py` + `docs/references/` + installed skills (`3rd_party/agent_methods_and_tools/src/agent_methods/methods/` → `.agents/skills/`) |
+| Change rationale / reference library | `core/references.py` + `docs/references/` + installed skills (a generic agent-methods library → `~/.config/opencode/skills/`) |
 
 
 
