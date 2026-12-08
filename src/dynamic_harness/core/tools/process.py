@@ -36,6 +36,7 @@ TOOL_BASH_DEF = ToolDef(
             "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000). Ignored for background jobs."},
             "workdir": {"type": "string", "description": "Working directory to run the command in (overrides a leading cd prefix; default is the sandbox/generated root)"},
             "run_in_background": {"type": "boolean", "description": "Start the command detached and return a job handle immediately instead of waiting. Use job_output to read its log and job_kill to stop it. Ideal for servers, watchers, and long builds."},
+            "lock": {"type": "boolean", "description": "Override the workspace-lock decision. Omit to let the harness decide (only a short read allowlist runs lock-free; shell lines default to locked). Pass false for commands that do not mutate the working tree (builds, tests, installs, network fetches) to keep parallel agents unblocked; pass true to force serialization of a write the harness might miss."},
         },
         "required": ["command"],
     },
@@ -88,6 +89,7 @@ async def bash(
     timeout: int = BashSafetyPolicy.DEFAULT_TIMEOUT_MS,
     workdir: str | None = None,
     run_in_background: bool = False,
+    lock: bool | None = None,
 ) -> str:
     command, workdir = BashSafetyPolicy.resolve_workdir(command, workdir)
     if not command:
@@ -100,15 +102,6 @@ async def bash(
     # Shell operators present -> interpret via a shell so `cd X && ...`, pipes,
     # and chained commands actually run instead of producing a hard exec error.
     use_shell = BashSafetyPolicy.needs_shell(command)
-
-    # Classify for locking (read / build / network / mutate). The decision lives
-    # in BashSafetyPolicy so an MCP bash wrapper reuses the same rule. Read,
-    # build, and network commands take no lock; only genuine mutations serialize.
-    try:
-        tokens = _shlex.split(command)
-    except ValueError:
-        tokens = []
-    kind = BashSafetyPolicy.classify(tokens)
 
     if run_in_background:
         # Detached work must not hold the workspace write lock (a dev server
@@ -140,24 +133,33 @@ async def bash(
             f"it with job_kill(job_id='{job.job_id}'). Log: {job.log_path}"
         )
 
-    lock = None
+    # Locking decision lives in BashSafetyPolicy so an MCP bash wrapper reuses
+    # the same rule: a short read allowlist is lock-free, shell lines and
+    # unparsable commands default to locked, and the model can override.
+    try:
+        tokens = _shlex.split(command)
+    except ValueError:
+        tokens = []
+    must_lock = BashSafetyPolicy.requires_lock(command, tokens, lock)
+
+    workspace_lock = None
     lock_acquired = False
-    if kind == "mutate":
+    if must_lock:
         lock_key = str(cwd) if cwd is not None else str(ctx.generated_root)
-        lock = await ctx.workspace_lock(lock_key)
+        workspace_lock = await ctx.workspace_lock(lock_key)
         try:
             # Bound the wait: a sibling mutating the same directory must not
             # stall this agent (or the whole tree) behind a long command.
             await asyncio.wait_for(
-                lock.acquire(), timeout=BashSafetyPolicy.LOCK_WAIT_SECONDS
+                workspace_lock.acquire(), timeout=BashSafetyPolicy.LOCK_WAIT_SECONDS
             )
             lock_acquired = True
         except asyncio.TimeoutError:
             return (
                 f"Error: another agent is currently mutating {lock_key}; waited "
                 f"{BashSafetyPolicy.LOCK_WAIT_SECONDS:.0f}s for the workspace lock "
-                f"and gave up. Retry shortly, or run this as a read-only or "
-                f"background command."
+                f"and gave up. Retry shortly, pass lock=false if this command is "
+                f"read-only, or use run_in_background=true."
             )
     try:
         if use_shell:
@@ -203,5 +205,5 @@ async def bash(
             result += f"\n(STDERR)\n{stderr.decode(errors='replace')}"
         return result.strip() or "(no output)"
     finally:
-        if lock_acquired and lock is not None:
-            lock.release()
+        if lock_acquired and workspace_lock is not None:
+            workspace_lock.release()

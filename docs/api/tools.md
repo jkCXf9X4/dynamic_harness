@@ -90,7 +90,7 @@ The registered tool count is authoritative from `register_default_tools()` in
 | 2 | `write` | `path: str, content: str` | No | Filesystem |
 | 3 | `glob` | `pattern: str` | No | Filesystem |
 | 4 | `grep` | `pattern: str, include?: str, path?: str` | No | Filesystem |
-| 5 | `bash` | `command: str, timeout?: int` | No | Shell |
+| 5 | `bash` | `command: str, timeout?: int, lock?: bool` | No | Shell |
 | 6 | `webfetch` | `url: str` | No | Network |
 | 7 | `edit` | `path: str, old_string: str, new_string: str` | No | Filesystem |
 | 8 | `delegate` | `description: str, role?: str, system_prompt?: str` | No | Orchestration |
@@ -198,7 +198,8 @@ Terminal tools (report, escalate, fail) set the agent's task status and stop the
     "command": { "type": "string", "description": "Shell command to execute" },
     "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000)" },
     "workdir": { "type": "string", "description": "Working directory (overrides a leading `cd <dir> &&` prefix)" },
-    "run_in_background": { "type": "boolean", "description": "Start detached and return a job handle immediately" }
+    "run_in_background": { "type": "boolean", "description": "Start detached and return a job handle immediately" },
+    "lock": { "type": "boolean", "description": "Override the workspace-lock decision: omit to let the harness decide, false for non-mutating work (builds, tests, installs, fetches), true to force serialization" }
   },
   "required": ["command"]
 }
@@ -206,7 +207,7 @@ Terminal tools (report, escalate, fail) set the agent's task status and stop the
 
 **Implementation:** `asyncio.create_subprocess_exec()` with stdout/stderr capture. Shell operators (`&&`, `||`, `|`, `;`, redirects) are supported by routing through `sh -c`; a bare command is exec'd directly. `start_new_session=True` puts each command in its own process group, so a timeout or cancel kills the whole tree with `SIGKILL` (`_kill_process_group`). The synchronous `timeout` is clamped by `BashSafetyPolicy.clamp_timeout` to `[1, 600000]` ms — a model cannot escalate one call into an unbounded block, and the timeout error no longer tells it to "pass a larger timeout".
 
-**Locking (per-path, not global):** `BashSafetyPolicy.classify` splits commands into `read` (no lock), `build` (no lock — a slow build must never serialize the tree), `network` (no lock — `curl`/`wget` do not coordinate local source writes), and `mutate` (serialize on the runtime's per-path workspace lock keyed by the resolved working directory). The mutate lock is acquired with a bounded `asyncio.wait_for(BashSafetyPolicy.LOCK_WAIT_SECONDS)`; contention returns a clean "another agent is currently mutating <dir>" error instead of hanging. `read`/`build`/`network` commands and background jobs never take the lock.
+**Locking (per-path, not global):** `BashSafetyPolicy.classify` splits commands into `read` (a short, stable allowlist: `ls`, `cat`, `head`, `tail`, `pwd`, `grep`, `rg`, `wc`, `stat`, `diff`, plus `git status`/`log`/`diff`/`show`/`rev-parse`) and `mutate` (everything else). `BashSafetyPolicy.requires_lock` decides the lock: an explicit `lock` parameter wins (`true` forces, `false` skips); otherwise any shell line (redirects, pipes, `&&`, `;`) is locked because it cannot be proven read-only, and only the read allowlist runs lock-free. Builds, tests, installs, and fetches are therefore locked by default — pass `lock=false` to keep parallel agents unblocked. The lock is the runtime's per-path workspace lock keyed by the resolved working directory, acquired with a bounded `asyncio.wait_for(lock.acquire(), BashSafetyPolicy.LOCK_WAIT_SECONDS)`; contention returns a clean "another agent is currently mutating <dir>" error instead of hanging. Read commands, `lock=false` calls, and background jobs never take the lock.
 
 **Background:** `run_in_background=true` spawns the command detached with stdout/stderr redirected to a log file and returns immediately with a `job_id` (and log path), regardless of `timeout`. Poll it with `job_output`, stop it with `job_kill`, enumerate with `job_list`. Management is process-local (`tools/jobs.py`); all jobs are killed when the run ends and on interpreter exit, so a dev server cannot outlive the harness.
 

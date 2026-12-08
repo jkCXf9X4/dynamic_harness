@@ -672,11 +672,15 @@ def test_tool_permission_eligibility() -> None:
 # -- BashSafetyPolicy -------------------------------------------------------
 
 
-def test_bash_safety_read_only_and_shell() -> None:
-    assert BashSafetyPolicy.is_read_only(["ls", "-la"]) is True
-    assert BashSafetyPolicy.is_read_only(["git", "status"]) is True
-    assert BashSafetyPolicy.is_read_only(["git", "commit", "-m", "x"]) is False
-    assert BashSafetyPolicy.is_read_only(["rm", "x"]) is False
+def test_bash_safety_classify_lock_and_shell() -> None:
+    assert BashSafetyPolicy.classify(["ls", "-la"]) == "read"
+    assert BashSafetyPolicy.classify(["git", "status"]) == "read"
+    assert BashSafetyPolicy.classify(["git", "commit", "-m", "x"]) == "mutate"
+    assert BashSafetyPolicy.classify(["rm", "x"]) == "mutate"
+    assert BashSafetyPolicy.requires_lock("ls -la", ["ls", "-la"]) is False
+    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"]) is True
+    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"], lock=False) is False
+    assert BashSafetyPolicy.requires_lock("ls", ["ls"], lock=True) is True
     assert BashSafetyPolicy.needs_shell("cd /x && ls") is True
     assert BashSafetyPolicy.needs_shell("ls -la") is False
     cmd, wd = BashSafetyPolicy.resolve_workdir("cd /tmp && ls", None)

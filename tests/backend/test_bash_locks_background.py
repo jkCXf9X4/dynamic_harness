@@ -25,29 +25,61 @@ def test_clamp_timeout_defaults_and_caps() -> None:
     )
 
 
-# ── A: read/build/mutate classification ──────────────────────────────
+# ── A: read/mutate classification and lock override ──────────────────
 
 
-def test_classify_read_build_mutate() -> None:
+def test_classify_read_mutate() -> None:
     assert BashSafetyPolicy.classify(["ls", "-la"]) == "read"
     assert BashSafetyPolicy.classify(["git", "status"]) == "read"
-    assert BashSafetyPolicy.classify(["jq", ".x"]) == "read"
+    assert BashSafetyPolicy.classify(["git", "log", "--oneline"]) == "read"
     assert BashSafetyPolicy.classify(["diff", "a", "b"]) == "read"
-    assert BashSafetyPolicy.classify(["ps", "aux"]) == "read"
-    assert BashSafetyPolicy.classify(["pytest", "-q"]) == "build"
-    assert BashSafetyPolicy.classify(["pip", "install", "x"]) == "build"
-    assert BashSafetyPolicy.classify(["make"]) == "build"
-    assert BashSafetyPolicy.classify(["eslint", "."]) == "build"
-    assert BashSafetyPolicy.classify(["dotnet", "build"]) == "build"
-    assert BashSafetyPolicy.classify(["curl", "https://x/api"]) == "network"
-    assert BashSafetyPolicy.classify(["wget", "https://x/f"]) == "network"
-    assert BashSafetyPolicy.classify(["rsync", "a", "b"]) == "network"
-    assert BashSafetyPolicy.classify(["docker", "ps"]) == "network"
-    assert BashSafetyPolicy.classify(["git", "fetch"]) == "network"
-    assert BashSafetyPolicy.classify(["git", "pull"]) == "network"
+    assert BashSafetyPolicy.classify(["grep", "-r", "x"]) == "read"
+    assert BashSafetyPolicy.classify(["wc", "-l", "f"]) == "read"
+    assert BashSafetyPolicy.classify(["pytest", "-q"]) == "mutate"
+    assert BashSafetyPolicy.classify(["pip", "install", "x"]) == "mutate"
+    assert BashSafetyPolicy.classify(["make"]) == "mutate"
+    assert BashSafetyPolicy.classify(["curl", "https://x/api"]) == "mutate"
+    assert BashSafetyPolicy.classify(["wget", "https://x/f"]) == "mutate"
+    assert BashSafetyPolicy.classify(["docker", "ps"]) == "mutate"
+    assert BashSafetyPolicy.classify(["git", "fetch"]) == "mutate"
+    assert BashSafetyPolicy.classify(["git", "pull"]) == "mutate"
     assert BashSafetyPolicy.classify(["rm", "-rf", "x"]) == "mutate"
     assert BashSafetyPolicy.classify(["git", "commit", "-m", "x"]) == "mutate"
     assert BashSafetyPolicy.classify([]) == "read"
+
+
+def test_requires_lock_read_allowlist_is_lock_free() -> None:
+    assert BashSafetyPolicy.requires_lock("ls -la", ["ls", "-la"]) is False
+    assert BashSafetyPolicy.requires_lock("git status", ["git", "status"]) is False
+    assert BashSafetyPolicy.requires_lock("cat f", ["cat", "f"]) is False
+
+
+def test_requires_lock_build_locked_by_default_override_unlocks() -> None:
+    args = ["pytest", "-q"]
+    assert BashSafetyPolicy.requires_lock("pytest -q", args) is True
+    assert BashSafetyPolicy.requires_lock("pytest -q", args, lock=False) is False
+
+
+def test_requires_lock_network_locked_by_default_override_unlocks() -> None:
+    args = ["curl", "https://x/api"]
+    assert BashSafetyPolicy.requires_lock("curl https://x/api", args) is True
+    assert BashSafetyPolicy.requires_lock("curl https://x/api", args, lock=False) is False
+
+
+def test_requires_lock_shell_line_locked_by_default_override_bypasses() -> None:
+    command = "echo x > f"
+    args = ["echo", "x", ">", "f"]
+    assert BashSafetyPolicy.requires_lock(command, args) is True
+    assert BashSafetyPolicy.requires_lock(command, args, lock=False) is False
+
+
+def test_requires_lock_explicit_true_forces_read_command() -> None:
+    assert BashSafetyPolicy.requires_lock("ls", ["ls"], lock=True) is True
+    assert BashSafetyPolicy.requires_lock("git status", ["git", "status"], lock=True) is True
+
+
+def test_requires_lock_empty_or_unparsable_is_locked() -> None:
+    assert BashSafetyPolicy.requires_lock("", []) is True
 
 
 # ── A: bounded per-path lock ─────────────────────────────────────────
@@ -76,8 +108,8 @@ async def test_mutate_gives_up_on_held_path_lock(runtime, tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_read_and_build_skip_the_path_lock(runtime, tmp_path) -> None:
-    """Read/build commands never wait on a held write lock."""
+async def test_read_and_lock_false_skip_the_path_lock(runtime, tmp_path) -> None:
+    """Read commands and explicit lock=false calls never wait on a held lock."""
     agent = runtime.delegate(Task(description="test"))
 
     held = await runtime.acquire_path_lock(str(tmp_path))
@@ -87,13 +119,101 @@ async def test_read_and_build_skip_the_path_lock(runtime, tmp_path) -> None:
             "bash", "tc1", agent=agent, command="ls", workdir=str(tmp_path),
         )
         build = await runtime.tool_registry.execute(
-            "bash", "tc2", agent=agent, command="pytest --version", workdir=str(tmp_path),
+            "bash", "tc2", agent=agent, command="pytest --version",
+            workdir=str(tmp_path), lock=False,
+        )
+        network = await runtime.tool_registry.execute(
+            "bash", "tc3", agent=agent, command="curl --version",
+            workdir=str(tmp_path), lock=False,
+        )
+        shell = await runtime.tool_registry.execute(
+            "bash", "tc4", agent=agent,
+            command=f"echo x > {tmp_path / 'out.txt'}", workdir=str(tmp_path),
+            lock=False,
         )
     finally:
         held.release()
 
     assert "workspace lock" not in read.content
     assert "workspace lock" not in build.content
+    assert "workspace lock" not in network.content
+    assert "workspace lock" not in shell.content
+    assert (tmp_path / "out.txt").read_text().strip() == "x"
+
+
+@pytest.mark.asyncio
+async def test_build_locked_by_default_lock_false_bypasses(
+    runtime, tmp_path, monkeypatch
+) -> None:
+    """A build/test command defaults to locked; lock=false opts out."""
+    agent = runtime.delegate(Task(description="test"))
+    monkeypatch.setattr(BashSafetyPolicy, "LOCK_WAIT_SECONDS", 0.05)
+
+    held = await runtime.acquire_path_lock(str(tmp_path))
+    await held.acquire()
+    try:
+        blocked = await runtime.tool_registry.execute(
+            "bash", "tc1", agent=agent, command="pytest --version",
+            workdir=str(tmp_path),
+        )
+        allowed = await runtime.tool_registry.execute(
+            "bash", "tc2", agent=agent, command="pytest --version",
+            workdir=str(tmp_path), lock=False,
+        )
+    finally:
+        held.release()
+
+    assert "workspace lock" in blocked.content
+    assert "workspace lock" not in allowed.content
+
+
+@pytest.mark.asyncio
+async def test_shell_line_locked_by_default_lock_false_bypasses(
+    runtime, tmp_path, monkeypatch
+) -> None:
+    """A shell redirect cannot be proven read-only, so it locks by default."""
+    agent = runtime.delegate(Task(description="test"))
+    monkeypatch.setattr(BashSafetyPolicy, "LOCK_WAIT_SECONDS", 0.05)
+
+    held = await runtime.acquire_path_lock(str(tmp_path))
+    await held.acquire()
+    try:
+        blocked = await runtime.tool_registry.execute(
+            "bash", "tc1", agent=agent,
+            command=f"echo x > {tmp_path / 'blocked.txt'}", workdir=str(tmp_path),
+        )
+        allowed = await runtime.tool_registry.execute(
+            "bash", "tc2", agent=agent,
+            command=f"echo x > {tmp_path / 'allowed.txt'}", workdir=str(tmp_path),
+            lock=False,
+        )
+    finally:
+        held.release()
+
+    assert "workspace lock" in blocked.content
+    assert "workspace lock" not in allowed.content
+    assert (tmp_path / "allowed.txt").read_text().strip() == "x"
+
+
+@pytest.mark.asyncio
+async def test_lock_true_forces_read_command_to_lock(
+    runtime, tmp_path, monkeypatch
+) -> None:
+    """Explicit lock=true serializes even an allowlisted read command."""
+    agent = runtime.delegate(Task(description="test"))
+    monkeypatch.setattr(BashSafetyPolicy, "LOCK_WAIT_SECONDS", 0.05)
+
+    held = await runtime.acquire_path_lock(str(tmp_path))
+    await held.acquire()
+    try:
+        blocked = await runtime.tool_registry.execute(
+            "bash", "tc1", agent=agent, command="ls", workdir=str(tmp_path),
+            lock=True,
+        )
+    finally:
+        held.release()
+
+    assert "workspace lock" in blocked.content
 
 
 @pytest.mark.asyncio

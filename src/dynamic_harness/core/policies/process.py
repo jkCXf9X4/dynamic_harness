@@ -1,15 +1,18 @@
 """Shell-safety policy as a composable policy object.
 
 The ``bash`` tool's concurrency decision — which commands mutate state and
-therefore need the global repo lock serialized — used to live as module
-constants inside the tool. This policy owns that classification, plus the
+therefore need the workspace lock serialized — used to live as module
+constants inside the tool. This policy owns a *hybrid* rule: a short, stable
+read allowlist proves the common read commands lock-free, while everything
+else defaults to locked because a shell line cannot be proven read-only. The
+model can override the verdict per call with ``lock``. The policy also owns
 shell-metacharacter detection and the leading-``cd`` prefix handling, so a
 plugin host providing a guarded ``bash`` wrapper (one of the advertised MCP
 bridge tools) applies the same safety decisions without importing the tool.
 
 The policy is pure: it never acquires locks or spawns processes. The caller
-decides what to do with the verdict (acquire the repo lock / use a shell / set
-the workdir).
+decides what to do with the verdict (acquire the workspace lock / use a shell /
+set the workdir).
 """
 
 from __future__ import annotations
@@ -26,76 +29,16 @@ class BashSafetyPolicy:
     so a command the harness treats as read-only stays read-only on the host.
     """
 
-    #: Commands that only read, so no repo lock is needed.
+    #: Short, stable read allowlist: commands with no workspace side effects.
+    #: Deliberately tiny — anything not proven here defaults to ``mutate`` and
+    #: the model can override with ``lock=false`` when it knows otherwise.
     READ_ONLY_COMMANDS: frozenset[str] = frozenset({
-        # file/text inspection
-        "ls", "cat", "head", "tail", "less", "more", "nl", "tac", "od",
-        "xxd", "hexdump", "file", "stat", "du", "df", "tree", "pwd",
-        "realpath", "readlink", "basename", "dirname", "which", "wc",
-        "sort", "uniq", "diff", "cmp", "comm", "cut", "paste", "tr",
-        "column", "fold", "expand", "grep", "find", "rg", "ag", "fd",
-        "fzf", "bat", "exa", "eza", "zcat", "zgrep", "strings", "jq", "yq",
-        "md5sum", "sha256sum", "cksum",
-        # process / environment observation
-        "ps", "pgrep", "kill", "pkill", "sleep", "test", "printf",
-        "date", "uname", "id", "whoami", "hostname", "echo", "env",
-        "printenv",
-        # script runners (no reliable static write signal)
-        "python3", "python",
+        "ls", "cat", "head", "tail", "pwd", "grep", "rg", "wc", "stat", "diff",
     })
 
+    #: ``git`` subcommands that only inspect repository state.
     READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
-        "status", "log", "show", "diff", "branch", "config", "stash", "blame",
-        "rev-parse",
-    })
-
-    #: Build/test/install commands. They write artifacts (caches, build dirs,
-    #: installed packages) but must NOT take the workspace write lock: holding
-    #: it for the whole lifetime of a slow build is exactly what serialized the
-    #: whole agent tree behind one command. They are treated as ``build`` and
-    #: run lock-free; the per-path write lock is reserved for genuine source
-    #: mutations (git commit, rm, mv, sed -i, ...).
-    BUILD_COMMANDS: frozenset[str] = frozenset({
-        "pytest", "py.test", "tox", "nox", "coverage",
-        "pip", "pip3", "uv", "poetry", "pipenv", "conda", "mamba",
-        "npm", "npx", "yarn", "pnpm", "bun",
-        "make", "cmake", "ninja", "meson", "bazel",
-        "cargo", "rustc", "go", "mvn", "mvnw", "gradle", "gradlew",
-        "tsc", "vite", "webpack", "esbuild", "rollup",
-        "ruff", "black", "isort", "mypy", "flake8",
-        "gcc", "g++", "clang", "clang++", "ld",
-        # linters / formatters / test runners
-        "eslint", "prettier", "biome", "stylelint", "jest", "vitest",
-        "mocha", "ava", "playwright", "cypress", "phpunit", "rspec", "rake",
-        "dotnet", "swift", "xcodebuild", "gofmt", "gofumpt", "shellcheck",
-        "hadolint", "yamllint", "markdownlint", "pre-commit",
-        "golangci-lint", "composer", "bundle", "gem", "sbt", "lein", "stack",
-        "cabal", "ghc", "dune", "opam", "mix",
-        # package managers (system/global, not the working tree)
-        "apt", "apt-get", "dnf", "yum", "pacman", "brew", "apk", "snap",
-        "flatpak", "nix",
-    })
-
-    #: Network clients that do not, on their own, coordinate local source
-    #: writes. They run lock-free (like build commands): a slow download must
-    #: not hold a directory's write lock. Caveat: ``curl -o file`` / ``wget`` /
-    #: ``scp`` / ``rsync`` download locally, yet still run unlocked — the
-    #: accepted cost of a simple name-based rule (use a file tool or a mutating
-    #: wrapper when coordination matters).
-    NETWORK_COMMANDS: frozenset[str] = frozenset({
-        "curl", "wget", "rsync", "scp", "sftp", "ftp", "ssh", "telnet",
-        "nc", "netcat", "ping", "traceroute", "mtr", "dig", "nslookup",
-        "host", "whois", "http", "https", "xh", "aria2c",
-        # infra / cloud CLIs (act on remote systems; no cwd lock)
-        "docker", "podman", "docker-compose", "terraform", "kubectl", "helm",
-        "aws", "gcloud", "az",
-    })
-
-    #: ``git`` subcommands that are network-bound (and may be slow). Treated as
-    #: network/lock-free for the same reason as ``curl``: a slow fetch must not
-    #: hold a directory's write lock.
-    NETWORK_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
-        "fetch", "pull", "clone",
+        "status", "log", "diff", "show", "rev-parse",
     })
 
     #: Default per-call bash timeout, in milliseconds (advertised in the tool
@@ -123,10 +66,14 @@ class BashSafetyPolicy:
     LEADING_CD: re.Pattern[str] = re.compile(r"^\s*cd\s+(\S+)\s*(?:&&\s*)?")
 
     @classmethod
-    def classify(cls, args: list[str]) -> Literal["read", "build", "network", "mutate"]:
-        """Classify a command for locking: ``read`` / ``build`` / ``network``
-        take no lock (they do not coordinate local source mutations), while
-        ``mutate`` serializes on the per-path workspace lock."""
+    def classify(cls, args: list[str]) -> Literal["read", "mutate"]:
+        """Classify a command for locking.
+
+        ``read`` means the command is on the short allowlist and takes no lock;
+        everything else is ``mutate`` and serializes on the per-path workspace
+        lock. An empty token list is treated as ``read`` here; callers use
+        :meth:`requires_lock`, which treats it as locked.
+        """
         if not args:
             return "read"
         base = Path(args[0]).name
@@ -134,18 +81,32 @@ class BashSafetyPolicy:
             return "read"
         if base == "git" and len(args) > 1 and args[1] in cls.READ_ONLY_GIT_SUBCOMMANDS:
             return "read"
-        if base == "git" and len(args) > 1 and args[1] in cls.NETWORK_GIT_SUBCOMMANDS:
-            return "network"
-        if base in cls.BUILD_COMMANDS:
-            return "build"
-        if base in cls.NETWORK_COMMANDS:
-            return "network"
         return "mutate"
 
     @classmethod
-    def is_read_only(cls, args: list[str]) -> bool:
-        """Heuristic: does this command only read?"""
-        return cls.classify(args) == "read"
+    def requires_lock(
+        cls,
+        command: str,
+        args: list[str],
+        lock: bool | None = None,
+    ) -> bool:
+        """Decide whether a bash call must take the workspace lock.
+
+        An explicit ``lock`` override wins (``True`` forces, ``False`` skips —
+        even for a shell line). Otherwise shell metacharacter commands are
+        locked because a shell line cannot be proven read-only, an empty token
+        list is locked because it is unparsable, and the short read allowlist
+        is the only way to run lock-free.
+        """
+        if lock is True:
+            return True
+        if lock is False:
+            return False
+        if cls.needs_shell(command):
+            return True
+        if not args:
+            return True
+        return cls.classify(args) != "read"
 
     @classmethod
     def clamp_timeout(cls, timeout_ms: int | None) -> int:
