@@ -14,11 +14,34 @@ from ..core.runtime import Runtime
 from ..llm.registry import ProviderRegistry
 
 
+def default_workspace_base() -> Path:
+    return Path.cwd() / ".dynamic-harness"
+
+
 @functools.lru_cache(maxsize=1)
 def workspace_dir() -> Path:
     ts = datetime.now().strftime("%y%m%d_%H%M%S")
     tmp_id = uuid4().hex[:4]
-    return Path.cwd() / ".dynamic-harness" / f"{ts}_{tmp_id}"
+    return default_workspace_base() / f"{ts}_{tmp_id}"
+
+
+def find_run_checkpoint(agent_id: str) -> Path | None:
+    """Locate a prior run's checkpoint dir by agent id under the default base.
+
+    Every CLI process gets a fresh timestamped workspace, so ``--resume <id>``
+    from the same directory cannot otherwise see an earlier run's state.
+    """
+    base = default_workspace_base()
+    if not base.is_dir():
+        return None
+    hits = [
+        d
+        for d in base.glob("*/checkpoints")
+        if (d / f"{agent_id}.json").is_file()
+    ]
+    if not hits:
+        return None
+    return max(hits, key=lambda d: (d / f"{agent_id}.json").stat().st_mtime)
 
 
 def build_runtime(args: argparse.Namespace) -> Runtime:
@@ -36,6 +59,25 @@ def build_runtime(args: argparse.Namespace) -> Runtime:
         base.mkdir(parents=True, exist_ok=True)
         artifact_root.mkdir(parents=True, exist_ok=True)
         repo_root.mkdir(parents=True, exist_ok=True)
+
+    # Point a fresh process at a previous run's persisted state. An explicit
+    # --checkpoint-dir wins; otherwise --resume discovers the earlier run under
+    # the default base and reuses its artifacts/repo as well.
+    checkpoint_dir = getattr(args, "checkpoint_dir", None)
+    resume_id = getattr(args, "resume", None)
+    discovered = None if args.temp or checkpoint_dir or not resume_id else find_run_checkpoint(resume_id)
+    if checkpoint_dir:
+        checkpoint_root = Path(checkpoint_dir)
+    elif discovered is not None:
+        checkpoint_root = discovered
+        run_root = discovered.parent
+        if not args.artifact_dir:
+            artifact_root = run_root / "artifacts"
+            artifact_root.mkdir(parents=True, exist_ok=True)
+        if not args.repo_dir:
+            repo_root = run_root / "repo"
+            repo_root.mkdir(parents=True, exist_ok=True)
+        trace_root = run_root / "traces"
 
     config = load_harness_config(getattr(args, "config", None))
     # The registry resolves the active model (``--model``/``--provider``

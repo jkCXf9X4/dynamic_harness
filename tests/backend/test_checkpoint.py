@@ -215,3 +215,60 @@ async def test_checkpoint_dir_removed_midrun_is_nonfatal_and_self_heals(tmp: Pat
     # The store self-healed the removed dir and persisted the final state.
     assert ckpt.exists()
     assert (ckpt / f"{root.id}.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_text_completion_persists_terminal_checkpoint(tmp: Path) -> None:
+    """A plain-text report must land in the checkpoint as completed, not as the
+    earlier mid-task snapshot."""
+    ckpt = tmp / "ckpt"
+    rt = _make_runtime(tmp / "rt", ckpt)
+    rt.set_llm(ScriptedProvider([_done("all work is done")]))
+
+    root = rt.delegate(Task(description="finish the job"))
+    await root.run()
+
+    cp = rt.checkpoint_store.load(root.id)
+    assert cp is not None
+    assert cp.terminated is True
+    assert cp.task.status.value == "completed"
+
+
+@pytest.mark.asyncio
+async def test_resume_completed_checkpoint_does_not_rerun(tmp: Path) -> None:
+    """Resuming a completed checkpoint must return the finished state untouched,
+    never spend a turn redoing the task."""
+    ckpt = tmp / "ckpt"
+    rt1 = _make_runtime(tmp / "rt1", ckpt)
+    rt1.set_llm(ScriptedProvider([_done("finished once")]))
+    root = rt1.delegate(Task(description="finish the job"))
+    await root.run()
+    agent_id = root.id
+
+    rt2 = _make_runtime(tmp / "rt2", ckpt)
+    provider = ScriptedProvider([_done("should never run")])
+    rt2.set_llm(provider)
+    recovered = await rt2.resume(agent_id)
+
+    assert recovered.id == agent_id
+    assert recovered.task.status.value == "completed"
+    assert provider.calls == []
+    cp = rt2.checkpoint_store.load(agent_id)
+    assert cp is not None and cp.task.status.value == "completed"
+
+
+@pytest.mark.asyncio
+async def test_safety_failure_persists_terminal_checkpoint(tmp: Path) -> None:
+    """A safety-path fail() (which returns without a loop-level persist) must
+    still leave a terminal failed checkpoint rather than a stale running one."""
+    ckpt = tmp / "ckpt"
+    rt = _make_runtime(tmp / "rt", ckpt)
+    agent = rt.delegate(Task(description="never finishes"))
+    agent._safety_max_iterations = 0
+
+    await agent.run()
+
+    cp = rt.checkpoint_store.load(agent.id)
+    assert cp is not None
+    assert cp.terminated is True
+    assert cp.task.status.value == "failed"

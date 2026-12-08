@@ -818,7 +818,15 @@ class Runtime:
             # child must come back on the same tier it was delegated with.
             model_profile=cp.task.model_profile,
         )
-        agent = self.delegate(task, agent_type=cp.agent_type, parent=parent)
+        agent = self.delegate(
+            task,
+            agent_type=cp.agent_type,
+            parent=parent,
+            # A root session keeps its id (so the CLI restore command and
+            # provenance stay stable); a child keeps the fresh-id + re-parent
+            # flow that its parent's children list expects.
+            agent_id=cp.agent_id if cp.task.parent_id is None else None,
+        )
         agent._has_run = True
         agent._iteration = 0
         agent.session_id = cp.session_id or agent.id
@@ -841,6 +849,12 @@ class Runtime:
             agent._expected_outputs = list(
                 getattr(live, "_expected_outputs", None) or []
             ) or None
+        if cp.task.status is TaskStatus.completed and message is None:
+            # A completed checkpoint IS the result. Never re-run it: the old code
+            # continued it and overwrote the finished state with a mid-task turn.
+            agent.task.status = TaskStatus.completed
+            self._active_root = agent
+            return agent
         nudge = message or (
             "A previous attempt of this task was interrupted. Resume NOW from your "
             "persisted plan and prior results (already in your context): "
@@ -1083,9 +1097,16 @@ class Runtime:
             await self._llm.aclose()
 
     def delegate(
-        self, task: Task, parent: Agent | None = None, agent_type: str | None = None
+        self,
+        task: Task,
+        parent: Agent | None = None,
+        agent_type: str | None = None,
+        *,
+        agent_id: str | None = None,
     ) -> Agent:
-        agent_id = uuid4().hex[:12]
+        # ``agent_id`` is used only by root checkpoint restore so the rebuilt
+        # session keeps its identity; every normal spawn omits it.
+        agent_id = agent_id or uuid4().hex[:12]
         # The runtime owns the hierarchy; never trust a caller-supplied parent_id.
         task.parent_id = parent.id if parent else None
         # Every root-level agent (initial root AND any self-heal successor that
@@ -1205,9 +1226,12 @@ class Runtime:
                 SkillInjectionPolicy(list(self.skill_registry), role=task.role)
             )
         self._agents[agent_id] = agent
-        self._task_graph[agent_id] = []
+        # setdefault keeps a restored root's existing children links intact.
+        self._task_graph.setdefault(agent_id, [])
         if parent:
-            self._task_graph.setdefault(parent.id, []).append(agent_id)
+            children = self._task_graph.setdefault(parent.id, [])
+            if agent_id not in children:
+                children.append(agent_id)
         task.status = TaskStatus.running
         return agent
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shlex
 import sys
 from pathlib import Path
 
@@ -9,16 +10,16 @@ from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.shortcuts import PromptSession
-
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from ..core.agent import Agent
 from ..core.prompts import ORCHESTRATOR_ROLE
+from ..core.runtime import Runtime
 from ..core.task import ActivityEventType
 from ..core.tools.agents import TOOL_ASK_DEF
-from ..core.runtime import Runtime
-from .common import build_runtime
+from .common import build_runtime, default_workspace_base
 from .present import build_agent_tree, fmt_int, render_text_tree
 from .profile import RunProfiler, run_meta
 from .state import StateWriter, attach_events
@@ -82,7 +83,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--artifact-dir", help="Directory for artifacts")
     parser.add_argument("--repo-dir", help="Directory for commit repository")
     parser.add_argument("--interactive", "-i", action="store_true", help="Interactive REPL mode")
-    parser.add_argument("--resume", metavar="AGENT_ID", help="Resume an interrupted/failed agent from its persisted checkpoint")
+    parser.add_argument("--resume", metavar="AGENT_ID", help="Restore a session from its checkpoint (TTY: open the REPL attached; non-TTY: run then exit)")
+    parser.add_argument("--checkpoint-dir", metavar="DIR",
+                        help="Checkpoint store to resume from (needed to reach a previous run's checkpoints)")
     parser.add_argument("--profile", action="store_true",
                         help="Profile the live session; write profile.txt/json + meta.json under the run root (or --profile-dir)")
     parser.add_argument("--profile-dir", metavar="DIR",
@@ -473,6 +476,9 @@ def _print_outcome(root: Agent | None, already_shown: str | None = None) -> None
         console.print(f"  {root.last_report.summary}\n")
     elif root.last_failure:
         console.print(f"\n[bold red]\u2717 Agent {root.id[:8]}[/] failed: {root.last_failure.error[:200]}\n")
+    elif root.task.status.value == "completed":
+        # A restored completed checkpoint has no live outcome payload.
+        console.print(f"[dim]Session {root.id[:8]} is already completed.[/]")
 
 
 def _print_provenance(runtime: Runtime, agent_id: str) -> None:
@@ -656,11 +662,15 @@ def _deliver_deferred_input(agent: Agent) -> None:
         console.print(f"[dim]Delivered {len(pending)} queued lines to the running agent.[/dim]")
 
 
-async def _run_interactive_async(runtime: Runtime) -> None:
+async def _run_interactive_async(
+    runtime: Runtime, root_agent: Agent | None = None
+) -> None:
     console.print("[bold]Dynamic Harness \u2014 Interactive Terminal[/]")
     console.print("Type a task, or /help for commands.\n")
-
-    root_agent: Agent | None = None
+    if root_agent is not None:
+        console.print(
+            f"[dim]Attached to session {root_agent.id} — type a message to continue.[/dim]\n"
+        )
 
     while True:
         try:
@@ -686,6 +696,60 @@ async def _run_interactive_async(runtime: Runtime) -> None:
         _print_outcome(root, shown.get("content"))
 
 
+def _print_restore_hint(runtime: Runtime, args: argparse.Namespace) -> None:
+    """Print a ready-to-paste command that restores this session.
+
+    In the default workspace (the run root under ``./.dynamic-harness``), resume
+    discovers the prior run from the same directory, so the line is just
+    ``--resume <id>``. Custom run dirs are spelled out. Credentials (``--api-key``)
+    are never echoed.
+    """
+    root = runtime.active_root()
+    store = runtime.checkpoint_store
+    if root is None or store is None:
+        return
+    # Presence check by path: avoids parsing a corrupt checkpoint in teardown.
+    if not (store.root / f"{root.id}.json").exists():
+        return
+
+    run_root = store.root.parent
+    try:
+        default_run = (
+            store.root.is_relative_to(default_workspace_base().resolve())
+            and runtime.artifact_store.root == (run_root / "artifacts").resolve()
+            and runtime.repository.root == (run_root / "repo").resolve()
+        )
+    except OSError:
+        default_run = False
+
+    cmd = ["dynamic-harness", "--resume", str(root.id)]
+    if getattr(args, "config", None):
+        cmd += ["--config", str(args.config)]
+    if not default_run:
+        cmd += [
+            "--checkpoint-dir", str(store.root),
+            "--artifact-dir", str(runtime.artifact_store.root),
+            "--repo-dir", str(runtime.repository.root),
+        ]
+    console.print(
+        "\n[bold cyan]Restore this session:[/]\n"
+        f"[bold]{escape(shlex.join(cmd))}[/]",
+        soft_wrap=True,
+    )
+
+
+async def _restore_interactive(runtime: Runtime, agent_id: str) -> None:
+    """Restore a session, then stay in the REPL attached to it.
+
+    ``--resume`` in a terminal must not just run and exit: the restored root is
+    handed to the interactive loop so a completed session can be continued and
+    an unfinished one can be followed up after it resumes.
+    """
+    root, _writer, shown = await _run(runtime, "", resume_id=agent_id)
+    _print_outcome(root, shown.get("content"))
+    await _run_interactive_async(runtime, root_agent=root)
+
+
 def main() -> int:
     args = _parse_args()
 
@@ -700,7 +764,12 @@ def main() -> int:
     exit_code = 0
     try:
         if args.resume:
-            exit_code = _run_batch(runtime, "", resume_id=args.resume)
+            # A terminal restore opens the REPL attached to the session; a
+            # non-TTY resume keeps the batch contract (run, then exit).
+            if sys.stdin.isatty():
+                asyncio.run(_restore_interactive(runtime, args.resume))
+            else:
+                exit_code = _run_batch(runtime, "", resume_id=args.resume)
         elif args.m:
             exit_code = _run_batch(runtime, Path(args.m).read_text())
         elif args.prompt:
@@ -721,6 +790,7 @@ def main() -> int:
                 f"({prof_dir / 'profile.txt'}, {prof_dir / 'profile.json'}, "
                 f"{prof_dir / 'meta.json'})"
             )
+        _print_restore_hint(runtime, args)
     return exit_code
 
 

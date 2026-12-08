@@ -108,6 +108,14 @@ otherwise its full conversation, plan, and progress are rebuilt from the JSON
 checkpoint on disk and it is continued. `message` appends a user nudge
 (defaults to a generic resume instruction).
 
+A checkpoint whose task is already `completed` is **not** re-run: the rebuilt
+agent is returned in the completed state (pass `message` to explicitly continue
+it). Failed, escalated, and interrupted checkpoints are continued as before. A
+restored root keeps its original agent id; a restored child gets a fresh id so
+the parent's children list is re-pointed. Terminal states are persisted at the
+transition — `report()`, `fail()`, and `escalate()` each write a checkpoint — so
+a resume never falls back to a stale mid-task snapshot.
+
 `parent` re-wires the rebuilt agent's parent linkage. The checkpoint stores the
 task (and its `parent_id`) but not the live parent object, so a disk-rebuilt
 agent otherwise has `parent=None` and would not be recognized as a direct child

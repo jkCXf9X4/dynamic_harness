@@ -2333,6 +2333,9 @@ class Agent:
             self._cancel_stream_children()
         self.outcome.report = payload
         self._runtime.deliver_report(self.id, payload)
+        # Terminal checkpoint: a completed run must persist as completed, so a
+        # later resume cannot fall back to an earlier mid-task snapshot.
+        self.persist_checkpoint()
 
     def record_archived_artifact(self, artifact_id: str) -> None:
         """Track an artifact archived mid-run (via the ``archive`` tool).
@@ -2593,6 +2596,8 @@ class Agent:
         e = Escalation(task_id=self.task.id, issue=issue, context=context)
         self.outcome.escalation = e
         self._runtime.deliver_escalation(self.id, e)
+        # Persist the terminal verdict (status is set by deliver_escalation).
+        self.persist_checkpoint()
 
     def fail(self, error: str, trace: str | None = None) -> None:
         if self.stream_children:
@@ -2601,3 +2606,6 @@ class Agent:
         self.outcome.failure = f
         self._telemetry.event("fail", error=error, trace=trace)
         self._runtime.deliver_failure(self.id, f)
+        # Persist the terminal verdict (status is set by deliver_failure) so a
+        # dead run's last checkpoint is not a stale "running" snapshot.
+        self.persist_checkpoint()

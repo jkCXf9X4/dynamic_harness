@@ -492,3 +492,105 @@ def test_print_reply_treats_agent_text_as_data_not_markup(monkeypatch):
     assert "[1] 'the [x] fix' vs step 2" in text
     assert "second line" in text
     assert text.replace(" ", "").startswith("abababab[1]")  # id prefix present
+
+
+def _capture_restore_hint(runtime, monkeypatch, config=None) -> str:
+    import io
+    from argparse import Namespace
+
+    from rich.console import Console
+
+    from dynamic_harness.cli import terminal
+    from dynamic_harness.cli.terminal import _print_restore_hint
+
+    out = io.StringIO()
+    monkeypatch.setattr(
+        terminal, "console",
+        Console(file=out, force_terminal=False, color_system=None, width=500),
+    )
+    _print_restore_hint(runtime, Namespace(config=config))
+    return out.getvalue()
+
+
+def test_restore_hint_names_a_self_contained_resume_line(runtime, monkeypatch):
+    """The printed line must reach this run's state from a fresh process: the
+    per-process checkpoint dir is otherwise unreachable, so every path that
+    restore needs is spelled out."""
+    agent = runtime.delegate(Task(description="root"))
+    runtime._active_root = agent
+    runtime.checkpoint_store.save(agent)
+
+    text = _capture_restore_hint(runtime, monkeypatch)
+
+    assert f"--resume {agent.id}" in text
+    assert f"--checkpoint-dir {runtime.checkpoint_store.root}" in text
+    assert f"--artifact-dir {runtime.artifact_store.root}" in text
+    assert f"--repo-dir {runtime.repository.root}" in text
+
+
+def test_restore_hint_echoes_explicit_config(runtime, monkeypatch):
+    agent = runtime.delegate(Task(description="root"))
+    runtime._active_root = agent
+    runtime.checkpoint_store.save(agent)
+
+    text = _capture_restore_hint(runtime, monkeypatch, config="/tmp/session.json")
+    assert "--config /tmp/session.json" in text
+
+
+def test_restore_hint_silent_without_a_checkpoint(runtime, monkeypatch):
+    runtime._active_root = runtime.delegate(Task(description="root"))
+    assert _capture_restore_hint(runtime, monkeypatch) == ""
+
+
+def test_restore_hint_short_in_default_workspace(runtime, monkeypatch, tmp):
+    """Running from the same directory is the default assumption: the line is
+    just ``--resume <id>`` and discovery supplies the rest."""
+    agent = runtime.delegate(Task(description="root"))
+    runtime._active_root = agent
+    runtime.checkpoint_store.save(agent)
+
+    from dynamic_harness.cli import terminal
+    monkeypatch.setattr(terminal, "default_workspace_base", lambda: tmp)
+
+    text = _capture_restore_hint(runtime, monkeypatch)
+    assert f"--resume {agent.id}" in text
+    assert "--checkpoint-dir" not in text
+    assert "--artifact-dir" not in text
+    assert "--repo-dir" not in text
+
+
+def test_find_run_checkpoint_discovers_prior_run(monkeypatch, tmp):
+    from dynamic_harness.cli import common
+
+    base = tmp / ".dynamic-harness"
+    run = base / "240101_000000_abcd"
+    (run / "checkpoints").mkdir(parents=True)
+    (run / "checkpoints" / "abc123.json").write_text("{}")
+    monkeypatch.setattr(common, "default_workspace_base", lambda: base)
+
+    assert common.find_run_checkpoint("abc123") == run / "checkpoints"
+    assert common.find_run_checkpoint("missing") is None
+
+
+def test_restore_interactive_attaches_restored_root(runtime, monkeypatch):
+    """A terminal ``--resume`` must hand the restored agent to the REPL instead
+    of running batch and exiting."""
+    from dynamic_harness.cli import terminal
+
+    restored = runtime.delegate(Task(description="root"))
+    seen: dict[str, object] = {}
+
+    async def fake_run(rt, description, *, root_agent=None, resume_id=None):
+        seen["resume_id"] = resume_id
+        return restored, object(), {}
+
+    async def fake_loop(rt, root_agent=None):
+        seen["attached"] = root_agent
+
+    monkeypatch.setattr(terminal, "_run", fake_run)
+    monkeypatch.setattr(terminal, "_run_interactive_async", fake_loop)
+
+    asyncio.run(terminal._restore_interactive(runtime, "abc123"))
+
+    assert seen["resume_id"] == "abc123"
+    assert seen["attached"] is restored

@@ -14,6 +14,7 @@ Terminal entry point for the runtime. Source: `src/dynamic_harness/cli/terminal.
 ## Entry
 - Console script `dynamic-harness` and `python -m dynamic_harness` both run `dynamic_harness.cli.terminal:main`.
 - Positional `prompt` (zero or more words) carries the inline task; `-m FILE` reads it from a file.
+- On close, the CLI prints a ready-to-paste restore line. In the default workspace it is just `--resume <root agent id>`: resume discovers the prior run under `./.dynamic-harness/*/checkpoints/` and reuses its artifacts/repo. Custom run dirs are spelled out explicitly; credentials are never echoed.
 
 ## Flags
 - `--config PATH` — explicit config file (overrides discovery).
@@ -24,7 +25,8 @@ Terminal entry point for the runtime. Source: `src/dynamic_harness/cli/terminal.
 - `--api-key KEY` — credential override; credentials are never read from the config file.
 - `--artifact-dir DIR`, `--repo-dir DIR` — artifact and commit repository locations.
 - `--interactive`, `-i` — REPL mode.
-- `--resume AGENT_ID` — resume an interrupted/failed agent from its persisted checkpoint.
+- `--resume AGENT_ID` — restore an agent from its persisted checkpoint. On a TTY the REPL opens attached to the restored session (a completed session is not re-run); otherwise it runs to completion and exits.
+- `--checkpoint-dir DIR` — explicit checkpoint store; `--resume` otherwise auto-discovers the prior run under `./.dynamic-harness/*/checkpoints/`.
 - `--profile` — profile the live session; writes profile.txt/json + meta.json under the run root.
 - `--profile-dir DIR` — profile output directory (default `<run root>/profile`).
 - `--profile-interval MS` — sampling interval, default 10.
