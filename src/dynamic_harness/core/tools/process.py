@@ -120,6 +120,19 @@ async def bash(
             job = await JOB_MANAGER.start(command, cwd, use_shell=use_shell)
         except (OSError, ValueError) as exc:
             return f"Error: could not start background command: {exc}"
+        if job.proc.returncode is not None:
+            # The job died inside the start-time liveness window. Reporting
+            # "Started background job" here would hide the failure until the
+            # agent happened to poll, so surface it now with the exit code and
+            # the log tail. The job stays registered: job_output still works.
+            tail = JOB_MANAGER.tail_log(job.log_path, 20)
+            return (
+                f"Error: background job {job.job_id} exited immediately with "
+                f"exit code {job.proc.returncode} (pid {job.proc.pid}). It is "
+                f"registered, so job_output(job_id='{job.job_id}') still shows "
+                f"its log. Log: {job.log_path}\n"
+                f"--- log tail ---\n{tail or '(no output)'}"
+            )
         return (
             f"Started background job {job.job_id} (pid {job.proc.pid}). It is not "
             f"waited on. Read its output with "

@@ -289,7 +289,6 @@ class Runtime:
 
         self._path_locks: dict[str, asyncio.Lock] = {}
         self._lock_guard = asyncio.Lock()
-        self._repo_lock = asyncio.Lock()
 
     @property
     def generated_root(self) -> Path | None:
@@ -586,13 +585,16 @@ class Runtime:
         return self._llm
 
     async def acquire_path_lock(self, path: str) -> asyncio.Lock:
-        """Return a per-path lock to serialize concurrent writes to the same file."""
-        async with self._lock_guard:
-            return self._path_locks.setdefault(path, asyncio.Lock())
+        """Return a per-path lock to serialize concurrent writes to the same file.
 
-    def repo_lock(self) -> asyncio.Lock:
-        """Global lock serializing repo-mutating operations (e.g. bash/git)."""
-        return self._repo_lock
+        The key is the *resolved* path, so two agents addressing one physical
+        directory by different spellings (`x`, `y/../x`, a symlink to `x`) share
+        one lock instead of silently getting independent ones. `resolve()` is
+        non-strict, so a not-yet-existing path is fine.
+        """
+        key = str(Path(path).resolve())
+        async with self._lock_guard:
+            return self._path_locks.setdefault(key, asyncio.Lock())
 
     def get_gitignore_filter(self) -> Callable[[str], bool]:
         gitignore = Path.cwd() / ".gitignore"
@@ -1620,6 +1622,9 @@ class Runtime:
         if self.trace_store:
             self.trace_store.clear()
         self._path_locks.clear()
+        # A reset wipes the locks, so it must also reap the background jobs those
+        # locks were guarding; otherwise a fresh run inherits live orphans.
+        JOB_MANAGER.kill_all_sync()
         self._agent_retries.clear()
         self._heal_counts.clear()
         self._agent_run_tasks_by_agent.clear()

@@ -76,9 +76,6 @@ class ToolContext:
     async def workspace_lock(self, path: str) -> asyncio.Lock:
         return await self._agent.workspace_lock(path)
 
-    def repo_lock(self) -> asyncio.Lock:
-        return self._agent.repo_lock()
-
     # -- read / context observation --------------------------------------
 
     @property

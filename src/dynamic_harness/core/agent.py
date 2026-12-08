@@ -2066,10 +2066,6 @@ class Agent:
         """Per-path lock serializing concurrent writes to the same file."""
         return await self._runtime.acquire_path_lock(str(path))
 
-    def repo_lock(self) -> asyncio.Lock:
-        """Global lock serializing repo-mutating operations across agents."""
-        return self._runtime.repo_lock()
-
     @property
     def generated_root(self) -> Any:
         return self._generated_root
