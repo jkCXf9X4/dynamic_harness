@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from prompt_toolkit.application import run_in_terminal
@@ -26,10 +27,11 @@ from .state import StateWriter, attach_events
 
 console = Console()
 
-# The CLI heartbeat rewrites the run-overview files (agents.txt etc.) on this
-# cadence, independent of events. Long LLM calls emit no activity events while
-# in flight, so an event-driven writer goes silent exactly while the most
-# expensive work happens; the timer keeps `tail -f agents.txt` live regardless.
+# The CLI heartbeat is the single periodic writer of the run-overview files
+# (agents.txt etc.): fixed, drift-free cadence, independent of events. Long LLM
+# calls emit no activity events while in flight, so an event-driven writer goes
+# silent exactly while the most expensive work happens; the timer keeps
+# `tail -f agents.txt` live regardless.
 HEARTBEAT_INTERVAL_S = 3
 
 _history: InMemoryHistory | None = None
@@ -426,13 +428,23 @@ async def _run(
 
     task = asyncio.ensure_future(run_task())
     async def heartbeat() -> None:
-        """Flush the run overview on a timer, independent of events.
+        """Snapshot the run overview on a fixed cadence, independent of events.
 
-        ``flush`` is fully synchronous, so a cancellation landing at the sleep
-        can never interrupt a write mid-file."""
+        Deadline-based rather than sleep-based, so the period does not drift
+        with the synchronous write cost (``snapshot`` is fully synchronous, so
+        a cancellation landing at the sleep can never interrupt a write
+        mid-file). If a write overruns the period, resync instead of firing a
+        catch-up burst.
+        """
+        period = HEARTBEAT_INTERVAL_S
+        deadline = time.monotonic() + period
         while True:
-            await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-            writer.flush(runtime)
+            await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            writer.snapshot(runtime)
+            now = time.monotonic()
+            deadline += period
+            if deadline < now:
+                deadline = now + period
 
     hb_task = asyncio.ensure_future(heartbeat())
     streamed_last: dict[str, str] = {}
@@ -440,7 +452,7 @@ async def _run(
         root = await _drive(runtime, task, question_queue, answer_queue, label_state, streamed_last)
     finally:
         _retire_task(hb_task)
-        writer.snapshot(runtime, force=True)
+        writer.snapshot(runtime)
     return root, writer, streamed_last
 
 

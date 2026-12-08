@@ -121,23 +121,23 @@ def test_terminal_report_snapshot_refreshes_tree(runtime, tmp_path):
     assert w.tree_path.exists()
 
 
-def test_snapshot_throttles_non_forced_calls(runtime, tmp_path):
-    w = StateWriter(tmp_path, snapshot_interval=3600.0)
+def test_snapshot_always_rewrites(runtime, tmp_path):
+    w = StateWriter(tmp_path)
     w.snapshot(runtime)
     first = w.tree_path.read_text()
     w.tree_path.write_text("stale")
-    w.snapshot(runtime)  # within interval -> throttled, no rewrite
-    assert w.tree_path.read_text() == "stale"
-    w.snapshot(runtime, force=True)  # terminal event -> forced flush
+    w.snapshot(runtime)  # no throttle: the caller owns the cadence
     assert w.tree_path.read_text() == first
 
 
-def test_activity_event_refreshes_tree_throttled(runtime, tmp_path):
-    w = StateWriter(tmp_path, snapshot_interval=0.0)
+def test_activity_event_does_not_snapshot(runtime, tmp_path):
+    w = StateWriter(tmp_path)
     attach_events(runtime, w)
     w.tree_path.unlink()
     agent = runtime.delegate(Task(description="working"))
     runtime.emit_activity(ActivityEvent(agent_id=agent.id, event_type=ActivityEventType.ITERATION))
+    assert not w.tree_path.exists()  # the heartbeat owns the write cadence
+    w.snapshot(runtime)
     assert w.tree_path.exists()
 
 
@@ -150,6 +150,17 @@ def test_snapshot_writes_agents_txt(runtime, tmp_path):
     assert "root task" in txt
     assert "child task" in txt
     assert "running" in txt
+
+
+def test_agents_txt_pulses_last_row(runtime, tmp_path):
+    w = StateWriter(tmp_path)
+    w.snapshot(runtime)
+    first = tmp_path.joinpath("agents.txt").read_text()
+    w.snapshot(runtime)
+    second = tmp_path.joinpath("agents.txt").read_text()
+    assert first.splitlines()[-1] == "..."
+    assert second.splitlines()[-1] == "(no agents)"
+    assert len(first) - len(second) == len("...\n")
 
 
 def test_agents_txt_shows_model(runtime, tmp_path):
@@ -279,11 +290,11 @@ def test_agents_txt_has_generated_header(runtime, tmp_path):
     assert "1 agents" in first
 
 
-def test_flush_bypasses_throttle(runtime, tmp_path):
-    w = StateWriter(tmp_path, snapshot_interval=3600.0)
+def test_snapshot_refreshes_agents_txt(runtime, tmp_path):
+    w = StateWriter(tmp_path)
     w.snapshot(runtime)
     tmp_path.joinpath("agents.txt").write_text("stale")
-    w.flush(runtime)  # heartbeat path: rate-limits itself, no throttle
+    w.snapshot(runtime)
     assert tmp_path.joinpath("agents.txt").read_text() != "stale"
 
 
@@ -297,7 +308,7 @@ def test_activity_age_rendered_for_running_agent(runtime, tmp_path):
         data={"turn": 2},
         timestamp=datetime.now(timezone.utc) - timedelta(seconds=90),
     ))
-    w.snapshot(runtime, force=True)
+    w.snapshot(runtime)
     txt = tmp_path.joinpath("agents.txt").read_text()
     assert "(turn 2 1m30s)" in txt
 
@@ -310,7 +321,7 @@ def test_activity_age_hidden_for_terminal_agent(runtime, tmp_path):
         agent_id=agent.id, event_type=ActivityEventType.ITERATION,
     ))
     runtime.deliver_report(agent.id, ReportPayload(task_id=agent.task.id, summary="s"))
-    w.snapshot(runtime, force=True)
+    w.snapshot(runtime)
     txt = tmp_path.joinpath("agents.txt").read_text()
     assert "[✓ completed]" in txt
     assert "(turn" not in txt

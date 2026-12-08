@@ -8,7 +8,6 @@ the run root for traceability and post-hoc / automated inspection.
 from __future__ import annotations
 
 import json
-import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,57 +48,42 @@ def _node_dict(node: AgentNode) -> dict[str, Any]:
 
 
 class StateWriter:
-    """Append-only ``events.jsonl`` plus latest ``agent_tree.json``/``stats.json``.
+    """Append-only ``events.jsonl`` plus the latest overview snapshot.
 
-    All three sit in the run root (parent of the artifact root), next to
-    ``artifacts/``, ``repo/``, and ``traces/`` for one-run overviews.
+    ``agent_tree.json``, ``stats.json``, and ``agents.txt`` are rewritten as a
+    unit by :meth:`snapshot`; all four sit in the run root (parent of the
+    artifact root), next to ``artifacts/``, ``repo/``, and ``traces/`` for
+    one-run overviews.
     """
 
-    def __init__(self, run_root: Path, *, snapshot_interval: float = 5.0) -> None:
+    def __init__(self, run_root: Path) -> None:
         self.root = Path(run_root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.tree_path = self.root / "agent_tree.json"
         self.stats_path = self.root / "stats.json"
         self.events_path = self.root / "events.jsonl"
         self.agents_txt_path = self.root / "agents.txt"
-        # Throttle for activity-driven snapshots: don't rewrite the tree on
-        # every LLM/tool event (build_agent_tree has a cost per call), only at
-        # most once per interval. Terminal events and the CLI heartbeat's
-        # flush() always bypass it.
-        self.snapshot_interval = snapshot_interval
-        self._last_snapshot = 0.0
         # agent_id → (epoch seconds, brief label) of the agent's most recent
         # activity event; feeds the per-agent age marker in the tree.
         self._last_activity: dict[str, tuple[float, str]] = {}
+        # Toggled on every write. ``tail -f`` keeps a byte offset, so an
+        # in-place rewrite of identical size is invisible to it; a shrinking
+        # rewrite makes it reset and print the whole file. Alternating a pulse
+        # row changes the rendered size every write, so every other snapshot is
+        # a full refresh instead of silence.
+        self._pulse = False
 
     def note_activity(self, agent_id: str, label: str, ts: float) -> None:
         """Record an agent's most recent activity (label + when it happened)."""
         self._last_activity[agent_id] = (ts, label)
 
-    def snapshot(self, runtime: Runtime, *, force: bool = False) -> None:
-        """Rewrite agent_tree.json + stats.json + agents.txt (text overview).
+    def snapshot(self, runtime: Runtime) -> None:
+        """Rewrite agent_tree.json + stats.json + agents.txt from live state.
 
-        Callers that fire frequently (activity events) omit ``force`` so the
-        write is throttled to at most once per ``snapshot_interval``; terminal
-        events (report / failure / escalation) pass ``force=True`` to guarantee
-        the tree reflects the final state immediately.
+        Unthrottled: the CLI heartbeat calls this on a fixed cadence, and
+        terminal events call it once so the tree reflects the final state
+        immediately. Callers own the rate; this method always writes.
         """
-        now = time.monotonic()
-        if not force and now - self._last_snapshot < self.snapshot_interval:
-            return
-        self._write(runtime)
-
-    def flush(self, runtime: Runtime) -> None:
-        """Time-based refresh for the CLI heartbeat.
-
-        Bypasses the activity-event throttle — the heartbeat rate-limits
-        itself — so ``tail -f agents.txt`` stays fresh even during long LLM
-        calls, which emit no activity events while in flight.
-        """
-        self._write(runtime)
-
-    def _write(self, runtime: Runtime) -> None:
-        self._last_snapshot = time.monotonic()
         # Build the tree once and reuse for both JSON and text output (building
         # it twice doubles the provenance-index scan on every terminal event).
         stats = build_stats(runtime)
@@ -120,8 +104,13 @@ class StateWriter:
             f"# generated {generated_at.strftime('%Y-%m-%dT%H:%M:%SZ')}"
             f" · {stats.agents} agents · ${stats.cost_usd:.2f}"
         )
+        self._pulse = not self._pulse
+        pulse = "...\n" if self._pulse else ""
+        # Pulse goes last, not under the header: tail reads from its saved
+        # offset, so on the grow tick the delta is exactly this line (a visible
+        # blink) and on the shrink tick it resets and prints the whole file.
         self.agents_txt_path.write_text(
-            header + "\n" + render_text_tree(nodes)
+            header + "\n" + render_text_tree(nodes) + pulse
         )
 
     def append_event(
@@ -145,19 +134,19 @@ def attach_events(runtime: Runtime, writer: StateWriter) -> None:
             "artifact_ids": payload.artifact_ids,
             "files_written": payload.files_written,
         })
-        writer.snapshot(runtime, force=True)
+        writer.snapshot(runtime)
 
     def on_failure(aid: str, fail: Any) -> None:
         writer.append_event({
             "event": "failure", "agent_id": aid, "error": fail.error,
         })
-        writer.snapshot(runtime, force=True)
+        writer.snapshot(runtime)
 
     def on_escalation(aid: str, esc: Any) -> None:
         writer.append_event({
             "event": "escalation", "agent_id": aid, "issue": esc.issue,
         })
-        writer.snapshot(runtime, force=True)
+        writer.snapshot(runtime)
 
     def on_activity(event: Any) -> None:
         writer.append_event({
@@ -166,13 +155,12 @@ def attach_events(runtime: Runtime, writer: StateWriter) -> None:
             "event_type": event.event_type.value,
             "data": event.data,
         }, ts=event.timestamp)
-        # Keep the tree fresh while work progresses (throttled), not only on
-        # terminal events — and remember what each agent did last so the tree
-        # can show a per-agent age marker.
+        # Remember what each agent did last so the tree can show a per-agent
+        # age marker. The tree itself is rewritten by the CLI heartbeat, not
+        # here — one clock, so the refresh cadence stays predictable.
         writer.note_activity(
             event.agent_id, activity_brief(event), event.timestamp.timestamp()
         )
-        writer.snapshot(runtime)
 
     runtime.on_report(on_report)
     runtime.on_failure(on_failure)
