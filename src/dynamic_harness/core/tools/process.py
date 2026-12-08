@@ -36,7 +36,7 @@ TOOL_BASH_DEF = ToolDef(
             "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000). Ignored for background jobs."},
             "workdir": {"type": "string", "description": "Working directory to run the command in (overrides a leading cd prefix; default is the sandbox/generated root)"},
             "run_in_background": {"type": "boolean", "description": "Start the command detached and return a job handle immediately instead of waiting. Use job_output to read its log and job_kill to stop it. Ideal for servers, watchers, and long builds."},
-            "lock": {"type": "boolean", "description": "Override the workspace-lock decision. Omit to let the harness decide (only a short read allowlist runs lock-free; shell lines default to locked). Pass false for commands that do not mutate the working tree (builds, tests, installs, network fetches) to keep parallel agents unblocked; pass true to force serialization of a write the harness might miss."},
+            "lock": {"type": "boolean", "description": "Override the workspace-lock decision. Omit to lock only suspected writers (mutating commands, including a suspected segment in a shell chain); reads, builds, tests, network, and unknown commands run lock-free. Pass true when a write must serialize even if the harness does not recognize it; pass false to force no lock."},
         },
         "required": ["command"],
     },
@@ -134,8 +134,9 @@ async def bash(
         )
 
     # Locking decision lives in BashSafetyPolicy so an MCP bash wrapper reuses
-    # the same rule: a short read allowlist is lock-free, shell lines and
-    # unparsable commands default to locked, and the model can override.
+    # the same fail-open rule: only recognized mutating commands take the lock,
+    # everything else (reads, builds, tests, network, unknown) runs lock-free,
+    # and the model can override with lock=true/false.
     try:
         tokens = _shlex.split(command)
     except ValueError:
@@ -158,8 +159,8 @@ async def bash(
             return (
                 f"Error: another agent is currently mutating {lock_key}; waited "
                 f"{BashSafetyPolicy.LOCK_WAIT_SECONDS:.0f}s for the workspace lock "
-                f"and gave up. Retry shortly, pass lock=false if this command is "
-                f"read-only, or use run_in_background=true."
+                f"and gave up. Retry shortly, pass lock=true to serialize a "
+                f"write, or use run_in_background=true."
             )
     try:
         if use_shell:

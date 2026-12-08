@@ -29,48 +29,75 @@ def test_clamp_timeout_defaults_and_caps() -> None:
 
 
 def test_classify_read_mutate() -> None:
+    # Read / build / network / unknown commands are all lock-free.
     assert BashSafetyPolicy.classify(["ls", "-la"]) == "read"
+    assert BashSafetyPolicy.classify(["cat", "f"]) == "read"
     assert BashSafetyPolicy.classify(["git", "status"]) == "read"
     assert BashSafetyPolicy.classify(["git", "log", "--oneline"]) == "read"
     assert BashSafetyPolicy.classify(["diff", "a", "b"]) == "read"
     assert BashSafetyPolicy.classify(["grep", "-r", "x"]) == "read"
     assert BashSafetyPolicy.classify(["wc", "-l", "f"]) == "read"
-    assert BashSafetyPolicy.classify(["pytest", "-q"]) == "mutate"
-    assert BashSafetyPolicy.classify(["pip", "install", "x"]) == "mutate"
-    assert BashSafetyPolicy.classify(["make"]) == "mutate"
-    assert BashSafetyPolicy.classify(["curl", "https://x/api"]) == "mutate"
-    assert BashSafetyPolicy.classify(["wget", "https://x/f"]) == "mutate"
-    assert BashSafetyPolicy.classify(["docker", "ps"]) == "mutate"
+    assert BashSafetyPolicy.classify(["pytest", "-q"]) == "read"
+    assert BashSafetyPolicy.classify(["pip", "install", "x"]) == "read"
+    assert BashSafetyPolicy.classify(["make"]) == "read"
+    assert BashSafetyPolicy.classify(["curl", "https://x/api"]) == "read"
+    assert BashSafetyPolicy.classify(["wget", "https://x/f"]) == "read"
+    assert BashSafetyPolicy.classify(["frobnicate", "--thing"]) == "read"
+    # Recognized writers (by basename) are the only mutators.
+    assert BashSafetyPolicy.classify(["rm", "-rf", "x"]) == "mutate"
+    assert BashSafetyPolicy.classify(["mv", "a", "b"]) == "mutate"
+    assert BashSafetyPolicy.classify(["chmod", "+x", "f"]) == "mutate"
+    assert BashSafetyPolicy.classify(["/bin/rm", "-rf", "x"]) == "mutate"
     assert BashSafetyPolicy.classify(["git", "fetch"]) == "mutate"
     assert BashSafetyPolicy.classify(["git", "pull"]) == "mutate"
-    assert BashSafetyPolicy.classify(["rm", "-rf", "x"]) == "mutate"
     assert BashSafetyPolicy.classify(["git", "commit", "-m", "x"]) == "mutate"
     assert BashSafetyPolicy.classify([]) == "read"
 
 
-def test_requires_lock_read_allowlist_is_lock_free() -> None:
+def test_requires_lock_reads_lock_free() -> None:
     assert BashSafetyPolicy.requires_lock("ls -la", ["ls", "-la"]) is False
     assert BashSafetyPolicy.requires_lock("git status", ["git", "status"]) is False
     assert BashSafetyPolicy.requires_lock("cat f", ["cat", "f"]) is False
 
 
-def test_requires_lock_build_locked_by_default_override_unlocks() -> None:
-    args = ["pytest", "-q"]
-    assert BashSafetyPolicy.requires_lock("pytest -q", args) is True
-    assert BashSafetyPolicy.requires_lock("pytest -q", args, lock=False) is False
+def test_requires_lock_recognized_writers_locked_by_default() -> None:
+    assert BashSafetyPolicy.requires_lock("rm -rf x", ["rm", "-rf", "x"]) is True
+    assert BashSafetyPolicy.requires_lock("mv a b", ["mv", "a", "b"]) is True
+    assert BashSafetyPolicy.requires_lock("chmod +x f", ["chmod", "+x", "f"]) is True
+    assert BashSafetyPolicy.requires_lock(
+        "git commit -m x", ["git", "commit", "-m", "x"]
+    ) is True
 
 
-def test_requires_lock_network_locked_by_default_override_unlocks() -> None:
-    args = ["curl", "https://x/api"]
-    assert BashSafetyPolicy.requires_lock("curl https://x/api", args) is True
-    assert BashSafetyPolicy.requires_lock("curl https://x/api", args, lock=False) is False
+def test_requires_lock_build_network_unknown_lock_free() -> None:
+    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"]) is False
+    assert BashSafetyPolicy.requires_lock(
+        "curl https://x/api", ["curl", "https://x/api"]
+    ) is False
+    assert BashSafetyPolicy.requires_lock(
+        "frobnicate --thing", ["frobnicate", "--thing"]
+    ) is False
 
 
-def test_requires_lock_shell_line_locked_by_default_override_bypasses() -> None:
+def test_requires_lock_checks_every_shell_segment() -> None:
+    assert BashSafetyPolicy.requires_lock("ls | grep x", ["ls", "|", "grep", "x"]) is False
+    assert BashSafetyPolicy.requires_lock(
+        "cat a | tee b", ["cat", "a", "|", "tee", "b"]
+    ) is True
+    assert BashSafetyPolicy.requires_lock(
+        "git commit -m x && git push", ["git", "commit", "-m", "x", "&&", "git", "push"]
+    ) is True
+    assert BashSafetyPolicy.requires_lock("FOO=1 rm -rf x", ["FOO=1", "rm", "-rf", "x"]) is True
+
+
+def test_requires_lock_redirect_is_fail_open() -> None:
+    # An unrecognized write (`echo x > f`) runs unlocked by default ...
     command = "echo x > f"
     args = ["echo", "x", ">", "f"]
-    assert BashSafetyPolicy.requires_lock(command, args) is True
-    assert BashSafetyPolicy.requires_lock(command, args, lock=False) is False
+    assert BashSafetyPolicy.requires_lock(command, args) is False
+    # ... lock=true forces serialization, lock=false suppresses a suspected writer.
+    assert BashSafetyPolicy.requires_lock(command, args, lock=True) is True
+    assert BashSafetyPolicy.requires_lock("rm -rf x", ["rm", "-rf", "x"], lock=False) is False
 
 
 def test_requires_lock_explicit_true_forces_read_command() -> None:
@@ -78,8 +105,13 @@ def test_requires_lock_explicit_true_forces_read_command() -> None:
     assert BashSafetyPolicy.requires_lock("git status", ["git", "status"], lock=True) is True
 
 
-def test_requires_lock_empty_or_unparsable_is_locked() -> None:
-    assert BashSafetyPolicy.requires_lock("", []) is True
+def test_requires_lock_empty_command_is_lock_free() -> None:
+    assert BashSafetyPolicy.requires_lock("", []) is False
+
+
+def test_requires_lock_unparsable_segment_falls_back_to_split() -> None:
+    # A bad quote must not hide a suspected writer.
+    assert BashSafetyPolicy.requires_lock("rm 'unterminated", []) is True
 
 
 # ── A: bounded per-path lock ─────────────────────────────────────────
@@ -142,57 +174,58 @@ async def test_read_and_lock_false_skip_the_path_lock(runtime, tmp_path) -> None
 
 
 @pytest.mark.asyncio
-async def test_build_locked_by_default_lock_false_bypasses(
+async def test_build_lock_free_by_default_recognized_writer_locks(
     runtime, tmp_path, monkeypatch
 ) -> None:
-    """A build/test command defaults to locked; lock=false opts out."""
+    """A build/test command runs lock-free; a recognized writer still locks."""
     agent = runtime.delegate(Task(description="test"))
     monkeypatch.setattr(BashSafetyPolicy, "LOCK_WAIT_SECONDS", 0.05)
 
     held = await runtime.acquire_path_lock(str(tmp_path))
     await held.acquire()
     try:
-        blocked = await runtime.tool_registry.execute(
+        build = await runtime.tool_registry.execute(
             "bash", "tc1", agent=agent, command="pytest --version",
             workdir=str(tmp_path),
         )
-        allowed = await runtime.tool_registry.execute(
-            "bash", "tc2", agent=agent, command="pytest --version",
-            workdir=str(tmp_path), lock=False,
+        writer = await runtime.tool_registry.execute(
+            "bash", "tc2", agent=agent, command="rm -rf nonexistent",
+            workdir=str(tmp_path),
         )
     finally:
         held.release()
 
-    assert "workspace lock" in blocked.content
-    assert "workspace lock" not in allowed.content
+    assert "workspace lock" not in build.content
+    assert "workspace lock" in writer.content
 
 
 @pytest.mark.asyncio
-async def test_shell_line_locked_by_default_lock_false_bypasses(
+async def test_shell_redirect_lock_free_by_default_lock_true_serializes(
     runtime, tmp_path, monkeypatch
 ) -> None:
-    """A shell redirect cannot be proven read-only, so it locks by default."""
+    """An unrecognized write (`echo x > f`) is fail-open; lock=true forces it."""
     agent = runtime.delegate(Task(description="test"))
     monkeypatch.setattr(BashSafetyPolicy, "LOCK_WAIT_SECONDS", 0.05)
 
     held = await runtime.acquire_path_lock(str(tmp_path))
     await held.acquire()
     try:
-        blocked = await runtime.tool_registry.execute(
+        open_by_default = await runtime.tool_registry.execute(
             "bash", "tc1", agent=agent,
-            command=f"echo x > {tmp_path / 'blocked.txt'}", workdir=str(tmp_path),
+            command=f"echo x > {tmp_path / 'open.txt'}", workdir=str(tmp_path),
         )
-        allowed = await runtime.tool_registry.execute(
+        forced = await runtime.tool_registry.execute(
             "bash", "tc2", agent=agent,
-            command=f"echo x > {tmp_path / 'allowed.txt'}", workdir=str(tmp_path),
-            lock=False,
+            command=f"echo x > {tmp_path / 'forced.txt'}", workdir=str(tmp_path),
+            lock=True,
         )
     finally:
         held.release()
 
-    assert "workspace lock" in blocked.content
-    assert "workspace lock" not in allowed.content
-    assert (tmp_path / "allowed.txt").read_text().strip() == "x"
+    assert "workspace lock" not in open_by_default.content
+    assert (tmp_path / "open.txt").read_text().strip() == "x"
+    assert "workspace lock" in forced.content
+    assert not (tmp_path / "forced.txt").exists()
 
 
 @pytest.mark.asyncio

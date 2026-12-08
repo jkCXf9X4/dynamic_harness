@@ -675,11 +675,15 @@ def test_tool_permission_eligibility() -> None:
 def test_bash_safety_classify_lock_and_shell() -> None:
     assert BashSafetyPolicy.classify(["ls", "-la"]) == "read"
     assert BashSafetyPolicy.classify(["git", "status"]) == "read"
+    assert BashSafetyPolicy.classify(["pytest", "-q"]) == "read"
+    assert BashSafetyPolicy.classify(["curl", "https://x"]) == "read"
     assert BashSafetyPolicy.classify(["git", "commit", "-m", "x"]) == "mutate"
     assert BashSafetyPolicy.classify(["rm", "x"]) == "mutate"
     assert BashSafetyPolicy.requires_lock("ls -la", ["ls", "-la"]) is False
-    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"]) is True
-    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"], lock=False) is False
+    assert BashSafetyPolicy.requires_lock("pytest -q", ["pytest", "-q"]) is False
+    assert BashSafetyPolicy.requires_lock("rm -rf x", ["rm", "-rf", "x"]) is True
+    assert BashSafetyPolicy.requires_lock("rm -rf x", ["rm", "-rf", "x"], lock=False) is False
+    assert BashSafetyPolicy.requires_lock("echo x > f", ["echo", "x", ">", "f"]) is False
     assert BashSafetyPolicy.requires_lock("ls", ["ls"], lock=True) is True
     assert BashSafetyPolicy.needs_shell("cd /x && ls") is True
     assert BashSafetyPolicy.needs_shell("ls -la") is False

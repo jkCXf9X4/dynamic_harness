@@ -1,14 +1,20 @@
 """Shell-safety policy as a composable policy object.
 
-The ``bash`` tool's concurrency decision — which commands mutate state and
-therefore need the workspace lock serialized — used to live as module
-constants inside the tool. This policy owns a *hybrid* rule: a short, stable
-read allowlist proves the common read commands lock-free, while everything
-else defaults to locked because a shell line cannot be proven read-only. The
-model can override the verdict per call with ``lock``. The policy also owns
-shell-metacharacter detection and the leading-``cd`` prefix handling, so a
-plugin host providing a guarded ``bash`` wrapper (one of the advertised MCP
-bridge tools) applies the same safety decisions without importing the tool.
+The ``bash`` tool's concurrency decision — which commands mutate the working
+tree and therefore need the workspace lock serialized — lives here as a
+composable policy. The rule is deliberately *fail-open*: only commands whose
+head is a known writer take the lock. Everything else — reads, builds, tests,
+installs, network calls, and any command the harness does not recognize — runs
+lock-free, so parallel agents stay unblocked. The model can override the verdict
+per call with ``lock`` (``true`` forces serialization, ``false`` suppresses a
+suspected writer). The policy also owns shell-metacharacter detection and the
+leading-``cd`` prefix handling, so a plugin host providing a guarded ``bash``
+wrapper (one of the advertised MCP bridge tools) applies the same safety
+decisions without importing the tool.
+
+The fail-open miss is deliberate: unrecognized writes such as ``find -delete``,
+``sort -o f``, or ``echo x > f`` run unlocked because their command head is not
+a known mutator. Callers that need such a write serialized pass ``lock=true``.
 
 The policy is pure: it never acquires locks or spawns processes. The caller
 decides what to do with the verdict (acquire the workspace lock / use a shell /
@@ -18,27 +24,37 @@ set the workdir).
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Literal
 
 
 class BashSafetyPolicy:
-    """Decides read-only-ness, shell-ness, and workdir for a bash command.
+    """Decides mutating-ness, shell-ness, and workdir for a bash command.
 
     Host-agnostic: an MCP ``bash`` wrapper reuses the exact same classification
-    so a command the harness treats as read-only stays read-only on the host.
+    so a command the harness treats as read-only stays lock-free on the host.
+
+    Fail-open by design: only a recognized writer (see ``MUTATING_COMMANDS`` /
+    ``MUTATING_GIT_SUBCOMMANDS``) takes the workspace lock. An unrecognized
+    write runs unlocked; pass ``lock=true`` to serialize it.
     """
 
-    #: Short, stable read allowlist: commands with no workspace side effects.
-    #: Deliberately tiny — anything not proven here defaults to ``mutate`` and
-    #: the model can override with ``lock=false`` when it knows otherwise.
-    READ_ONLY_COMMANDS: frozenset[str] = frozenset({
-        "ls", "cat", "head", "tail", "pwd", "grep", "rg", "wc", "stat", "diff",
+    #: Command heads that are known to mutate the working tree. This is the
+    #: *only* set that takes the lock: a command whose basename is absent runs
+    #: lock-free, so builds, tests, and network calls never block siblings.
+    MUTATING_COMMANDS: frozenset[str] = frozenset({
+        "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown", "chgrp",
+        "ln", "truncate", "dd", "tee", "sed", "patch", "tar", "unzip", "gunzip",
     })
 
-    #: ``git`` subcommands that only inspect repository state.
-    READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
-        "status", "log", "diff", "show", "rev-parse",
+    #: ``git`` subcommands that write to the repository. A ``git`` command whose
+    #: subcommand is absent (status, log, diff, …) runs lock-free.
+    MUTATING_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
+        "add", "am", "apply", "branch", "checkout", "cherry-pick", "clean",
+        "clone", "commit", "config", "fetch", "init", "merge", "mv", "pull",
+        "push", "rebase", "reset", "restore", "revert", "rm", "stash",
+        "submodule", "switch", "tag", "worktree",
     })
 
     #: Default per-call bash timeout, in milliseconds (advertised in the tool
@@ -65,23 +81,32 @@ class BashSafetyPolicy:
     #: directory; the remainder is the command to run.
     LEADING_CD: re.Pattern[str] = re.compile(r"^\s*cd\s+(\S+)\s*(?:&&\s*)?")
 
+    #: Shell-chain separators: each segment is classified independently so a
+    #: suspected writer anywhere in the chain takes the lock. Redirects (`>`)
+    #: are NOT separators — `echo x > f` stays one segment and is lock-free
+    #: (the deliberate fail-open miss).
+    SEGMENT_SEP: re.Pattern[str] = re.compile(r"[|&;\n]+")
+
+    #: Leading environment assignments (`NAME=value`) before the real command
+    #: word, e.g. `FOO=1 rm -rf x` must classify as `rm`.
+    ENV_ASSIGN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
     @classmethod
     def classify(cls, args: list[str]) -> Literal["read", "mutate"]:
         """Classify a command for locking.
 
-        ``read`` means the command is on the short allowlist and takes no lock;
-        everything else is ``mutate`` and serializes on the per-path workspace
-        lock. An empty token list is treated as ``read`` here; callers use
-        :meth:`requires_lock`, which treats it as locked.
+        ``mutate`` means the command head is a recognized writer and takes the
+        per-path workspace lock; everything else — including an empty token
+        list — is ``read`` and runs lock-free (fail-open).
         """
         if not args:
             return "read"
         base = Path(args[0]).name
-        if base in cls.READ_ONLY_COMMANDS:
-            return "read"
-        if base == "git" and len(args) > 1 and args[1] in cls.READ_ONLY_GIT_SUBCOMMANDS:
-            return "read"
-        return "mutate"
+        if base in cls.MUTATING_COMMANDS:
+            return "mutate"
+        if base == "git" and len(args) > 1 and args[1] in cls.MUTATING_GIT_SUBCOMMANDS:
+            return "mutate"
+        return "read"
 
     @classmethod
     def requires_lock(
@@ -93,20 +118,41 @@ class BashSafetyPolicy:
         """Decide whether a bash call must take the workspace lock.
 
         An explicit ``lock`` override wins (``True`` forces, ``False`` skips —
-        even for a shell line). Otherwise shell metacharacter commands are
-        locked because a shell line cannot be proven read-only, an empty token
-        list is locked because it is unparsable, and the short read allowlist
-        is the only way to run lock-free.
+        even for a shell line). Otherwise every shell segment of ``command`` is
+        classified independently: the call locks iff some segment's command
+        head is a recognized writer. Leading ``NAME=value`` env assignments are
+        dropped before classification. Shell metacharacters, redirects, pipes,
+        and unparsable segments do NOT force a lock by themselves; an
+        unrecognized write runs unlocked (pass ``lock=true`` to serialize it).
+        An empty command is lock-free.
         """
         if lock is True:
             return True
         if lock is False:
             return False
-        if cls.needs_shell(command):
-            return True
-        if not args:
-            return True
-        return cls.classify(args) != "read"
+        if not command:
+            return False
+        for segment in cls.SEGMENT_SEP.split(command):
+            if not segment.strip():
+                continue
+            try:
+                tokens = shlex.split(segment)
+            except ValueError:
+                # One bad quote must not hide a suspected writer: fall back to
+                # a plain whitespace split and classify the head anyway.
+                tokens = segment.split()
+            tokens = cls._strip_env_assignments(tokens)
+            if cls.classify(tokens) == "mutate":
+                return True
+        return False
+
+    @classmethod
+    def _strip_env_assignments(cls, tokens: list[str]) -> list[str]:
+        """Drop leading ``NAME=value`` tokens before the real command word."""
+        index = 0
+        while index < len(tokens) and cls.ENV_ASSIGN.match(tokens[index]):
+            index += 1
+        return tokens[index:]
 
     @classmethod
     def clamp_timeout(cls, timeout_ms: int | None) -> int:
