@@ -21,7 +21,11 @@ TOOL_BASH_DEF = ToolDef(
                 "and an explicit workdir; when the command uses shell operators (&&, ||, |, "
                 ";, etc.) it runs through a shell so chained commands work. Each call is a "
                 "fresh process with no persistent working directory — use cd prefixes or the "
-                "workdir parameter to run in another directory. WARNING: arbitrary shell "
+                "workdir parameter to run in another directory. For long-running or "
+                "never-exiting commands (dev servers, watchers, `tail -f`) pass "
+                "run_in_background=true: the call returns a job handle immediately and you "
+                "poll it with job_output / stop it with job_kill instead of blocking. "
+                "WARNING: arbitrary shell "
                 "commands are executed WITHOUT a sandbox and can read/write the host "
                 "filesystem, access the network, and run as the invoking user — this is a "
                 "deliberate security-boundary decision of the harness.",
@@ -29,8 +33,9 @@ TOOL_BASH_DEF = ToolDef(
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "Command with arguments to execute. A leading 'cd <dir> && ' prefix sets the working directory; shell chains (&&, |, ;) are supported."},
-            "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000)"},
+            "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000). Ignored for background jobs."},
             "workdir": {"type": "string", "description": "Working directory to run the command in (overrides a leading cd prefix; default is the sandbox/generated root)"},
+            "run_in_background": {"type": "boolean", "description": "Start the command detached and return a job handle immediately instead of waiting. Use job_output to read its log and job_kill to stop it. Ideal for servers, watchers, and long builds."},
         },
         "required": ["command"],
     },
@@ -76,28 +81,71 @@ async def _retrieve_stdin_close_state(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def bash(*, ctx: ToolContext, command: str, timeout: int = 120000, workdir: str | None = None) -> str:
+async def bash(
+    *,
+    ctx: ToolContext,
+    command: str,
+    timeout: int = BashSafetyPolicy.DEFAULT_TIMEOUT_MS,
+    workdir: str | None = None,
+    run_in_background: bool = False,
+) -> str:
     command, workdir = BashSafetyPolicy.resolve_workdir(command, workdir)
     if not command:
         return f"(no-op) Working directory would be: {workdir or ctx.generated_root}"
 
+    # Never let the model escalate a single command into an unbounded block.
+    timeout = BashSafetyPolicy.clamp_timeout(timeout)
     cwd = Path(workdir) if workdir else ctx.generated_root
-    repo_lock = None
 
     # Shell operators present -> interpret via a shell so `cd X && ...`, pipes,
     # and chained commands actually run instead of producing a hard exec error.
     use_shell = BashSafetyPolicy.needs_shell(command)
 
-    # Heuristic read-only check (kept even in shell mode: base the decision on
-    # the first command token, which is generally the mutating one). Decision
-    # lives in BashSafetyPolicy so an MCP bash wrapper reuses the same rule.
+    # Classify for locking (read / build / network / mutate). The decision lives
+    # in BashSafetyPolicy so an MCP bash wrapper reuses the same rule. Read,
+    # build, and network commands take no lock; only genuine mutations serialize.
     try:
         tokens = _shlex.split(command)
     except ValueError:
         tokens = []
-    if tokens and not BashSafetyPolicy.is_read_only(tokens):
-        repo_lock = ctx.repo_lock()
-        await repo_lock.acquire()
+    kind = BashSafetyPolicy.classify(tokens)
+
+    if run_in_background:
+        # Detached work must not hold the workspace write lock (a dev server
+        # would otherwise block every other agent forever). It also returns
+        # immediately, so the per-call timeout does not apply.
+        from .jobs import JOB_MANAGER
+
+        try:
+            job = await JOB_MANAGER.start(command, cwd, use_shell=use_shell)
+        except (OSError, ValueError) as exc:
+            return f"Error: could not start background command: {exc}"
+        return (
+            f"Started background job {job.job_id} (pid {job.proc.pid}). It is not "
+            f"waited on. Read its output with "
+            f"job_output(job_id='{job.job_id}'), list jobs with job_list, and stop "
+            f"it with job_kill(job_id='{job.job_id}'). Log: {job.log_path}"
+        )
+
+    lock = None
+    lock_acquired = False
+    if kind == "mutate":
+        lock_key = str(cwd) if cwd is not None else str(ctx.generated_root)
+        lock = await ctx.workspace_lock(lock_key)
+        try:
+            # Bound the wait: a sibling mutating the same directory must not
+            # stall this agent (or the whole tree) behind a long command.
+            await asyncio.wait_for(
+                lock.acquire(), timeout=BashSafetyPolicy.LOCK_WAIT_SECONDS
+            )
+            lock_acquired = True
+        except asyncio.TimeoutError:
+            return (
+                f"Error: another agent is currently mutating {lock_key}; waited "
+                f"{BashSafetyPolicy.LOCK_WAIT_SECONDS:.0f}s for the workspace lock "
+                f"and gave up. Retry shortly, or run this as a read-only or "
+                f"background command."
+            )
     try:
         if use_shell:
             proc = await asyncio.create_subprocess_exec(
@@ -124,9 +172,10 @@ async def bash(*, ctx: ToolContext, command: str, timeout: int = 120000, workdir
         except asyncio.TimeoutError:
             await _kill_process_group(proc)
             return (
-                f"Error: command timed out after {timeout}ms (the whole process "
-                f"group was killed). Pass a larger 'timeout' (ms) parameter for "
-                f"long-running commands."
+                f"Error: command timed out after {timeout}ms and its process group "
+                f"was killed. For long-running work use run_in_background=true and "
+                f"poll job_output; the maximum synchronous timeout is "
+                f"{BashSafetyPolicy.MAX_TIMEOUT_MS}ms."
             )
         except asyncio.CancelledError:
             # The agent was cancelled (kill/resume/reset) mid-command: take the
@@ -141,5 +190,5 @@ async def bash(*, ctx: ToolContext, command: str, timeout: int = 120000, workdir
             result += f"\n(STDERR)\n{stderr.decode(errors='replace')}"
         return result.strip() or "(no output)"
     finally:
-        if repo_lock:
-            repo_lock.release()
+        if lock_acquired and lock is not None:
+            lock.release()

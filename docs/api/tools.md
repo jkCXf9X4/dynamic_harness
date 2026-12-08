@@ -7,7 +7,7 @@ classes:
   - ToolResult
   - ToolRegistry
 summary: >
-  Complete reference for all 27 built-in tools, their OpenAPI schemas,
+  Complete reference for the built-in tools, their OpenAPI schemas,
   implementations, and the ToolRegistry API for registering custom tools.
 related:
   - runtime.md
@@ -196,13 +196,56 @@ Terminal tools (report, escalate, fail) set the agent's task status and stop the
   "name": "bash",
   "parameters": {
     "command": { "type": "string", "description": "Shell command to execute" },
-    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 30000)" }
+    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000)" },
+    "workdir": { "type": "string", "description": "Working directory (overrides a leading `cd <dir> &&` prefix)" },
+    "run_in_background": { "type": "boolean", "description": "Start detached and return a job handle immediately" }
   },
   "required": ["command"]
 }
 ```
 
-**Implementation:** `asyncio.create_subprocess_exec()` with stdout/stderr capture. The command is split into arguments via shell-quoting rules — **no shell operators (pipes, redirects, `&&`, `||`, etc.) are supported**. Kills process on timeout. Returns combined stdout + stderr.
+**Implementation:** `asyncio.create_subprocess_exec()` with stdout/stderr capture. Shell operators (`&&`, `||`, `|`, `;`, redirects) are supported by routing through `sh -c`; a bare command is exec'd directly. `start_new_session=True` puts each command in its own process group, so a timeout or cancel kills the whole tree with `SIGKILL` (`_kill_process_group`). The synchronous `timeout` is clamped by `BashSafetyPolicy.clamp_timeout` to `[1, 600000]` ms — a model cannot escalate one call into an unbounded block, and the timeout error no longer tells it to "pass a larger timeout".
+
+**Locking (per-path, not global):** `BashSafetyPolicy.classify` splits commands into `read` (no lock), `build` (no lock — a slow build must never serialize the tree), `network` (no lock — `curl`/`wget` do not coordinate local source writes), and `mutate` (serialize on the runtime's per-path workspace lock keyed by the resolved working directory). The mutate lock is acquired with a bounded `asyncio.wait_for(BashSafetyPolicy.LOCK_WAIT_SECONDS)`; contention returns a clean "another agent is currently mutating <dir>" error instead of hanging. `read`/`build`/`network` commands and background jobs never take the lock.
+
+**Background:** `run_in_background=true` spawns the command detached with stdout/stderr redirected to a log file and returns immediately with a `job_id` (and log path), regardless of `timeout`. Poll it with `job_output`, stop it with `job_kill`, enumerate with `job_list`. Management is process-local (`tools/jobs.py`); all jobs are killed when the run ends and on interpreter exit, so a dev server cannot outlive the harness.
+
+---
+
+### 5a. `job_output` — Read a background job's status and log
+
+```json
+{
+  "name": "job_output",
+  "parameters": {
+    "job_id": { "type": "string", "description": "Job handle from a background bash call" },
+    "tail_lines": { "type": "integer", "description": "Last N log lines (default 200; 0 = full buffered tail)" }
+  },
+  "required": ["job_id"]
+}
+```
+
+Returns a JSON status (`running`, `exit_code`, `pid`, `elapsed_seconds`, `log_path`) followed by the tail of the combined stdout/stderr log (capped at the last 256 KiB on disk).
+
+### 5b. `job_kill` — Stop a background job
+
+```json
+{
+  "name": "job_kill",
+  "parameters": { "job_id": { "type": "string" } },
+  "required": ["job_id"]
+}
+```
+
+Kills the job's whole process group (`SIGKILL`). A job that already exited returns an "already exited" note instead of an error.
+
+### 5c. `job_list` — List background jobs
+
+```json
+{ "name": "job_list", "parameters": {} }
+```
+
+Returns a JSON array of job status snapshots (empty list → "No background jobs.").
 
 ---
 
@@ -557,7 +600,7 @@ Escalations are never resumed.
   "parameters": {
     "result_id": { "type": "string", "description": "Handle returned by an earlier tool call's cached-result footer" },
     "command": { "type": "string", "description": "Shell command; the snapshot text is piped to its stdin (e.g. 'rg -i pattern | head -50', 'wc -l', 'jq .')" },
-    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000)" }
+    "timeout": { "type": "integer", "description": "Timeout in milliseconds (default 120000, maximum 600000)" }
   },
   "required": ["result_id", "command"]
 }

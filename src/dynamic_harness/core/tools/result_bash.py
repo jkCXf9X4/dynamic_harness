@@ -51,9 +51,10 @@ TOOL_RESULT_BASH_DEF = ToolDef(
 
 
 async def result_bash(
-    *, ctx: ToolContext, result_id: str, command: str, timeout: int = 120000
+    *, ctx: ToolContext, result_id: str, command: str, timeout: int = BashSafetyPolicy.DEFAULT_TIMEOUT_MS
 ) -> str:
     """Run a shell command over a cached snapshot's text (piped to stdin)."""
+    timeout = BashSafetyPolicy.clamp_timeout(timeout)
     text = ctx.result_store.get(result_id)
     if text is None:
         return (
@@ -101,8 +102,8 @@ async def result_bash(
         await _kill_process_group(proc)
         return (
             f"Error: command timed out after {timeout}ms (the whole process "
-            f"group was killed). Pass a larger 'timeout' (ms) parameter or "
-            f"narrow the filter."
+            f"group was killed). Narrow the filter, or raise 'timeout' up to "
+            f"{BashSafetyPolicy.MAX_TIMEOUT_MS}ms."
         )
     except asyncio.CancelledError:
         # Agent cancelled mid-command (kill/resume/reset): take the process

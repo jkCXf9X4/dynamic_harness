@@ -37,6 +37,7 @@ from .spawn_limits import (
     delegate_target_signature,
 )
 from .tools import ToolRegistry, register_default_tools
+from .tools.jobs import JOB_MANAGER
 from .events import EventBus
 from .task import ActivityEvent, ActivityEventType, BudgetRequest, Escalation, Failure, ReportPayload, Task, TaskStatus
 from .trace import TraceStore
@@ -255,7 +256,9 @@ class Runtime:
         # by the interactive terminal as the target for mid-run injections.
         self._active_root: Agent | None = None
 
-        self.tool_registry = ToolRegistry()
+        self.tool_registry = ToolRegistry(
+            tool_timeout_seconds=config.safety.tool_timeout_seconds,
+        )
         register_default_tools(
             self.tool_registry,
             model_profiles=[(name, p.description) for name, p in config.profiles.items()],
@@ -746,14 +749,19 @@ class Runtime:
         # `delegate()` (parent is None) when configured: it runs until it finishes
         # on its own (the oversee caller decides when to kill it). Child agents
         # spawned later inherit the runtime cap from `delegate`.
-        await root.run()
-        root = await self._recover(root)
-        # Reclaim the completed subtree's in-memory contexts now that the run
-        # has produced its final result; keep the active root so the interactive
-        # caller can still continue/re-inspect it.
-        self.collect_garbage(preserve_active_root=True)
-        self._active_root = root
-        return root
+        try:
+            await root.run()
+            root = await self._recover(root)
+            # Reclaim the completed subtree's in-memory contexts now that the run
+            # has produced its final result; keep the active root so the interactive
+            # caller can still continue/re-inspect it.
+            self.collect_garbage(preserve_active_root=True)
+            self._active_root = root
+            return root
+        finally:
+            # A run that ended must not leave detached background jobs (dev
+            # servers, watchers) alive after the agent that started them is done.
+            await JOB_MANAGER.kill_all()
 
     async def resume(
         self,

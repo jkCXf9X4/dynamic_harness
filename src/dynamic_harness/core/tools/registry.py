@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json as _json
+import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from pydantic import BaseModel, Field
@@ -50,6 +50,17 @@ def tools_for_role(role: str | None) -> frozenset[str] | None:
 NON_CACHEABLE_TOOLS: frozenset[str] = ResultCachePolicy.DEFAULT_NON_CACHEABLE
 
 
+# Tools that legitimately block for a long time because they wait on another
+# agent or on the user, not on a subprocess the caller can background. The
+# registry execution ceiling (ToolRegistry.tool_timeout_seconds) does not apply
+# to these: bounding them would kill a healthy long delegation.
+DEFAULT_TIMEOUT_EXEMPT_TOOLS: frozenset[str] = frozenset({
+    "delegate", "converse", "resume", "ask", "kill", "status",
+    "report", "escalate", "fail",
+    "job_output", "job_kill", "job_list",
+})
+
+
 class ToolResult:
     def __init__(
         self,
@@ -76,9 +87,22 @@ class ToolRegistry:
     def __init__(
         self,
         cache_policy: ResultCachePolicy | None = None,
+        *,
+        tool_timeout_seconds: float | None = None,
+        timeout_exempt_tools: frozenset[str] | set[str] | None = None,
     ) -> None:
         self._tools: dict[str, tuple[ToolDef, ToolFunc]] = {}
         self._cache_policy: ResultCachePolicy = cache_policy or ResultCachePolicy()
+        # Backstop ceiling around every non-exempt tool call. bash bounds itself
+        # per call (and can run in the background), so this mainly protects
+        # against custom / MCP tools and any tool that ignores cancellation.
+        # None disables the ceiling.
+        self._tool_timeout_seconds = tool_timeout_seconds
+        self._timeout_exempt_tools: frozenset[str] = (
+            frozenset(timeout_exempt_tools)
+            if timeout_exempt_tools is not None
+            else DEFAULT_TIMEOUT_EXEMPT_TOOLS
+        )
 
     def register(self, tool_def: ToolDef, fn: ToolFunc) -> None:
         self._tools[tool_def.name] = (tool_def, fn)
@@ -121,11 +145,13 @@ class ToolRegistry:
             # tool's output verbatim — no snapshot, no re-slicing.
             try:
                 content, images = self._normalize(
-                    await fn(
-                        ctx=ctx, token_limit=token_limit, token_offset=token_offset,
-                        **kwargs,
+                    await self._invoke(
+                        name, fn, ctx,
+                        {"token_limit": token_limit, "token_offset": token_offset, **kwargs},
                     )
                 )
+            except asyncio.TimeoutError:
+                return self._timeout_result(name, tool_call_id)
             except Exception as e:
                 return ToolResult(
                     tool_call_id=tool_call_id, content=f"Error executing {name}: {e}"
@@ -133,7 +159,9 @@ class ToolRegistry:
             return ToolResult(tool_call_id=tool_call_id, content=content, images=images)
 
         try:
-            content, images = self._normalize(await fn(ctx=ctx, **kwargs))
+            content, images = self._normalize(await self._invoke(name, fn, ctx, kwargs))
+        except asyncio.TimeoutError:
+            return self._timeout_result(name, tool_call_id)
         except Exception as e:
             return ToolResult(tool_call_id=tool_call_id, content=f"Error executing {name}: {e}")
 
@@ -155,8 +183,42 @@ class ToolRegistry:
             tool_call_id=tool_call_id, content=content, result_id=result_id, images=images
         )
 
+    async def _invoke(
+        self,
+        name: str,
+        fn: ToolFunc,
+        ctx: ToolContext,
+        kwargs: dict[str, Any],
+    ) -> str | ToolOutput | None:
+        """Run a tool function under the optional registry-level ceiling.
+
+        Exempt agent-control tools (delegate/converse/resume/...), which
+        legitimately block on other agents or the user, are never bounded here.
+        bash bounds its own subprocess per call, so it is bounded too but with
+        a better message from the tool itself.
+        """
+        coro = fn(ctx=ctx, **kwargs)
+        if (
+            self._tool_timeout_seconds is not None
+            and name not in self._timeout_exempt_tools
+        ):
+            return await asyncio.wait_for(coro, timeout=self._tool_timeout_seconds)
+        return await coro
+
+    def _timeout_result(self, name: str, tool_call_id: str) -> ToolResult:
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            content=(
+                f"Error: tool '{name}' exceeded its "
+                f"{self._tool_timeout_seconds:.0f}s execution ceiling and was "
+                "cancelled. For long-running shell work use bash with "
+                "run_in_background=true (then poll job_output), or delegate the "
+                "work to a child agent."
+            ),
+        )
+
     @staticmethod
-    def _normalize(out: "str | ToolOutput | None") -> tuple[str, list[str]]:
+    def _normalize(out: str | ToolOutput | None) -> tuple[str, list[str]]:
         """Normalize a tool's return to a ``(text, images)`` pair.
 
         Tools return a plain str (the common path) or a ``ToolOutput`` when

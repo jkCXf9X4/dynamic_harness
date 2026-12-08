@@ -53,7 +53,7 @@ decisions and wording without coupling to the harness core.
 | `VerifyPolicy` | `verify.py` | Mechanical acceptance-term scan over a child's artifact body (G1). |
 | `NudgePolicy` | `nudge.py` | Conditions + wording for the delegate-rarity and low-iteration soft notices. |
 | `ToolPermissionPolicy` | `permissions.py` | Role tool allow-lists (`ORCHESTRATOR_ALLOWED_TOOLS` / `ROLE_TOOL_OVERRIDES`) + agent-state eligibility (killable / conversable / resumable). |
-| `BashSafetyPolicy` | `process.py` | Read-only-ness, shell-metacharacter detection, and leading-`cd` workdir resolution for the `bash` tool. |
+| `BashSafetyPolicy` | `process.py` | Command classification (`read` / `build` / `network` / `mutate`) for per-path locking, shell-metacharacter detection, leading-`cd` workdir resolution, and the bash timeout clamp (`DEFAULT_TIMEOUT_MS` / `MAX_TIMEOUT_MS`) for the `bash` tool. |
 | `WebFetchPolicy` | `network.py` | URL host validation (SSRF), fetch-size caps, and redirect budgets for `webfetch`. |
 | `SandboxPolicy` | `filesystem.py` | Filesystem containment: safe-path resolution, sandbox root, hidden-file filtering. |
 | `ContextMetricPolicy` | `context.py` | Token-estimation proxies (chars/words per token), compress-retry counts, and the context-fill threshold decision + wording. |

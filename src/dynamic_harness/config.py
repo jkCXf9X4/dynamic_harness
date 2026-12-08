@@ -441,6 +441,18 @@ class SafetyConfig(BaseModel):
 "separate from llm.call_timeout_seconds, which bounds a single "
                      "LLM request.",
     )
+    tool_timeout_seconds: float | None = Field(
+        default=1800.0, gt=0,
+        description="Backstop ceiling on a single tool call's execution time, in "
+                    "seconds (an asyncio wait_for around ToolRegistry.execute). "
+                    "Agent-control tools that legitimately block on other agents "
+                    "or the user (delegate, converse, resume, ask, kill, status, "
+                    "...) are exempt. bash additionally bounds each synchronous "
+                    "call with its own timeout and can run detached via "
+                    "run_in_background, so this mainly protects custom / MCP tools "
+                    "and any tool that otherwise ignores cancellation. None "
+                    "disables the ceiling.",
+    )
     disable_root_timeout: bool = Field(
         default=True,
         description="Exempt only the TOP (root) agent from safety.timeout_seconds. "

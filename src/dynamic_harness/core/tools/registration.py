@@ -7,6 +7,7 @@ from . import artifacts as _artifacts
 from . import comms as _comms
 from . import context as _context
 from . import filesystem as _filesystem
+from . import jobs as _jobs
 from . import network as _network
 from . import planning as _planning
 from . import process as _process
@@ -31,6 +32,9 @@ def register_default_tools(
     registry.register(_filesystem.TOOL_GLOB_DEF, _filesystem.glob)
     registry.register(_filesystem.TOOL_GREP_DEF, _filesystem.grep)
     registry.register(_process.TOOL_BASH_DEF, _process.bash)
+    registry.register(_jobs.TOOL_JOB_OUTPUT_DEF, _jobs.job_output)
+    registry.register(_jobs.TOOL_JOB_KILL_DEF, _jobs.job_kill)
+    registry.register(_jobs.TOOL_JOB_LIST_DEF, _jobs.job_list)
     registry.register(_network.TOOL_WEBFETCH_DEF, _network.webfetch)
     registry.register(_filesystem.TOOL_EDIT_DEF, _filesystem.edit)
     registry.register(_agents.make_delegate_def(model_profiles), _agents.delegate)
